@@ -43,11 +43,18 @@ pnpm dev
 
 A source build opens [your saved user data](docs/saved-data-compatibility.md#a-run-from-source) just like an installed build, so close any running installed copy first. To run against an isolated directory instead, set `INFINITARY_USER_DATA_DIR` to an empty folder.
 
-### Syncing Upstream Updates and Rebuilding on Windows
+### Automatic In-App Fork Updates and Survival Gate
+
+Custom Windows builds packaged with `update-and-rebuild.ps1` include a native in-app fork updater (`src/core/update/forkUpdates.ts`):
+
+- Checks `upstream/main` automatically every 4 hours (and on **Check for updates** in **Settings → General → Version**) and verifies compatibility against your custom commits in memory via `git merge-tree`.
+- Shows the native **Update** control inside Infinitary when upstream commits merge cleanly; blocks one-click overwrite and lists exact conflicting files whenever upstream edits overlap custom lines.
+- Clicking **Update** creates a `backup/pre-update-*` Git tag, rebases and runs the full custom feature test gate plus privacy audit, packages into `dist-staging` without touching the live app, syncs both remotes, rotates the previous build to `dist/win-unpacked.previous`, and swaps atomically only after every check passes.
+
+Manual CLI trigger (optional):
 
 ```powershell
-# Fetch upstream/main, fast-forward main, rebase custom/resilient-failover, test, audit, push, and rebuild:
-.\update-and-rebuild.ps1 -PushBoth -CacheRoot D:\
+.\update-and-rebuild.ps1 -PushBoth -CacheRoot D:\ -LaunchAfterBuild
 ```
 
 ## License and Attribution

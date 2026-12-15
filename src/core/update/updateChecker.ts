@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { AppFollowReason, AppFollowResult } from "@shared/appFollow";
 import type { DeviceChip } from "@shared/devices";
@@ -31,6 +30,7 @@ import {
   linuxUpdateCommand,
   readLinuxInstallation,
 } from "./linuxInstall";
+import { createForkUpdateChecker, readCustomSourceBuildMarker } from "./forkUpdates";
 import { createMacUpdateChecker, type MacUpdateDriver } from "./macUpdates";
 import {
   BUILDS_URL,
@@ -1087,6 +1087,24 @@ export function createInstalledUpdateChecker(
   // source is no installation, so it reads what a Mac reads unless a stand-in
   // names a package.
   const resourcesDir = app.resourcesDir ?? "";
+  // A locally packaged custom fork build (`resources/custom-source-build.json`)
+  // uses the native fork updater: polls upstream/main automatically, checks
+  // merge compatibility in memory via `git merge-tree`, stages + tests in an
+  // isolated worktree before touching the live app, and swaps atomically.
+  const customForkMarker =
+    app.platform === "win32" && !overrides.windowsInstaller
+      ? readCustomSourceBuildMarker(resourcesDir)
+      : null;
+  if (customForkMarker) {
+    return createForkUpdateChecker({
+      marker: customForkMarker,
+      currentVersion,
+      channel: () => policyChannel() ?? resolveUpdateChannel(app.userDataDir, currentVersion),
+      saving,
+      ...(options.endForInstaller ? { end: options.endForInstaller } : {}),
+      openExternal: options.openExternal,
+    });
+  }
   const linux =
     app.platform === "linux" && (app.packaged || overrides.linuxPackage)
       ? readLinuxInstallation({
@@ -1113,17 +1131,10 @@ export function createInstalledUpdateChecker(
             })
           : undefined
       : undefined;
-  // An installed Windows app runs its channel's installer; a run from source
-  // or a custom locally packaged fork build (`custom-source-build.json`) is not
-  // managed by the stock installer so clicking Update never overwrites or loops
-  // against the separate stock installation folder.
-  const customWindowsBuild =
-    app.platform === "win32" &&
-    !overrides.windowsInstaller &&
-    (Boolean(resourcesDir && existsSync(join(resourcesDir, "custom-source-build.json"))) ||
-      env.INFINITARY_DISABLE_STOCK_UPDATER === "1");
   const windows =
-    app.platform === "win32" && !customWindowsBuild && (app.packaged || overrides.windowsInstaller)
+    app.platform === "win32" &&
+    env.INFINITARY_DISABLE_STOCK_UPDATER !== "1" &&
+    (app.packaged || overrides.windowsInstaller)
       ? { chip: thisDeviceSystem(app.platform).chip ?? process.arch }
       : undefined;
   // An update the hand-over did not finish, said once by the copy it kept.
