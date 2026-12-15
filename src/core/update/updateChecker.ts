@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { AppFollowReason, AppFollowResult } from "@shared/appFollow";
 import type { DeviceChip } from "@shared/devices";
@@ -1113,10 +1114,16 @@ export function createInstalledUpdateChecker(
           : undefined
       : undefined;
   // An installed Windows app runs its channel's installer; a run from source
-  // is no installation, so it reads what a Mac reads unless a stand-in says
-  // it is one.
+  // or a custom locally packaged fork build (`custom-source-build.json`) is not
+  // managed by the stock installer so clicking Update never overwrites or loops
+  // against the separate stock installation folder.
+  const customWindowsBuild =
+    app.platform === "win32" &&
+    !overrides.windowsInstaller &&
+    (Boolean(resourcesDir && existsSync(join(resourcesDir, "custom-source-build.json"))) ||
+      env.INFINITARY_DISABLE_STOCK_UPDATER === "1");
   const windows =
-    app.platform === "win32" && (app.packaged || overrides.windowsInstaller)
+    app.platform === "win32" && !customWindowsBuild && (app.packaged || overrides.windowsInstaller)
       ? { chip: thisDeviceSystem(app.platform).chip ?? process.arch }
       : undefined;
   // An update the hand-over did not finish, said once by the copy it kept.
