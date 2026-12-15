@@ -100,6 +100,62 @@ const SAFETY_REFUSAL_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
+ * Explicit marker a lower-tier restricted worker (SIMPLE or NORMAL) can emit
+ * in a report after checking local sources and Jev to hand off immediately to
+ * the next capability tier (`SIMPLE -> NORMAL -> HARD`).
+ */
+export const RESTRICTED_ESCALATE_MARKER = "[ESCALATE_TIER]";
+
+const RESTRICTED_ESCALATION_PATTERNS: readonly RegExp[] = [
+  /\[ESCALATE_TIER\]/i,
+  /\b(?:escalat(?:e|ing|ion)\s+(?:this\s+task\s+)?to\s+(?:the\s+)?(?:next\s+tier|stronger\s+model|higher\s+tier|restricted\s+planner|higher[- ]capability\s+model))\b/i,
+  /\b(?:hand(?:ing)?\s+over|hand\s+off|handoff)\s+(?:this\s+task\s+)?to\s+(?:the\s+)?(?:next\s+tier|stronger\s+model|higher\s+tier|restricted\s+planner)\b/i,
+  /\b(?:stuck|blocked|unable\s+to\s+solve|cannot\s+solve|could\s+not\s+resolve)\b[^.\n]{0,120}\b(?:request(?:ing)?\s+escalation|need(?:s)?\s+(?:a\s+)?stronger\s+model|take\s+over)\b/i,
+];
+
+/**
+ * High-precision detector for a lower-tier restricted worker explicitly asking
+ * the host to escalate the task to the next stronger tier after exhausting
+ * local source lookups.
+ */
+export function looksLikeRestrictedEscalationRequest(text: string | undefined | null): boolean {
+  if (!text) return false;
+  const sample = text.trim();
+  if (!sample) return false;
+  return RESTRICTED_ESCALATION_PATTERNS.some((pattern) => pattern.test(sample));
+}
+
+const LOCAL_UNREACHABLE_HARD_PATTERNS: readonly RegExp[] = [
+  /\bThe server could not be reached\b/i,
+  /\bECONNREFUSED\b/i,
+];
+
+const LOCAL_TRANSIENT_FAILURE_PATTERNS: readonly RegExp[] = [
+  /\b(?:ECONNRESET|ETIMEDOUT|fetch failed|socket hang up)\b/i,
+  /\b(?:max_time_limit|timed out after|internal error during token generation)\b/i,
+];
+
+/**
+ * Whether a provider error on a lower-tier local/restricted worker indicates
+ * an unreachable endpoint (escalate immediately) or repeated timeout/drop
+ * (escalate after consecutive failures).
+ */
+export function classifyLocalWorkerFailure(
+  error: string | undefined | null,
+): "unreachable" | "transient" | undefined {
+  if (!error) return undefined;
+  const sample = error.trim();
+  if (!sample) return undefined;
+  if (LOCAL_UNREACHABLE_HARD_PATTERNS.some((pattern) => pattern.test(sample))) {
+    return "unreachable";
+  }
+  if (LOCAL_TRANSIENT_FAILURE_PATTERNS.some((pattern) => pattern.test(sample))) {
+    return "transient";
+  }
+  return undefined;
+}
+
+/**
  * High-precision detector for cloud safety or policy refusals in errors,
  * crewmate reports, or First Mate closing text. Ordinary build, test, or
  * network errors must not match.

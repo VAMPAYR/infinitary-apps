@@ -1,4 +1,9 @@
-import type { FirstmateResilienceSettings } from "@shared/firstmateResilience";
+import {
+  classifyLocalWorkerFailure,
+  type FirstmateResilienceSettings,
+  looksLikeRestrictedEscalationRequest,
+  RESTRICTED_ESCALATE_MARKER,
+} from "@shared/firstmateResilience";
 import type { Slot } from "@shared/modelSlots";
 import { describe, expect, it, vi } from "vitest";
 import { freshDatabase } from "../../../tests/helpers/database";
@@ -384,6 +389,131 @@ describe("ResilientCrewFailover", () => {
       "escalated",
     );
     expect(h.requestMove).toHaveBeenLastCalledWith(task.id, {
+      by: "firstmate",
+      model: PLANNER_KEY,
+    });
+  });
+
+  it("handles explicit worker self-escalation directly from SIMPLE to NORMAL to HARD even without pre-stamped shape.restricted", async () => {
+    expect(
+      looksLikeRestrictedEscalationRequest(
+        `Checked local sources with Jev and verified endpoints; ${RESTRICTED_ESCALATE_MARKER} handoff needed.`,
+      ),
+    ).toBe(true);
+    expect(
+      looksLikeRestrictedEscalationRequest(
+        "Stuck after checking local documentation; requesting escalation to a stronger model.",
+      ),
+    ).toBe(true);
+    expect(looksLikeRestrictedEscalationRequest("Completed unit tests and updated config.")).toBe(
+      false,
+    );
+
+    const h = buildHarness({
+      fallbacks: [],
+      restrictedModels: [],
+      restrictedOnlyOfferings: [PLANNER_KEY, MEDIUM_WORKER_KEY, SIMPLE_WORKER_KEY],
+      restrictedCrewPlanners: [],
+      restrictedCrewImplementers: [],
+      autoSameLevelFailover: true,
+      autoReturnToPrimary: true,
+      restrictedImplementerFreshRetries: 2,
+    });
+
+    // Spawned directly onto SIMPLE restricted worker without pre-stamping shape.restricted.
+    const task = h.tasks.create({
+      id: "sec-self-escalate",
+      kind: "work",
+      title: "Direct local worker task",
+      prompt: "Execute bounded local check",
+      status: "active",
+      shape: { kind: "chore" },
+    });
+    h.tasks.placement.recordConversation(task.id, {
+      model: { provider: CUSTOM_LOCAL_PROVIDER, id: "local-worker-fast" },
+    });
+    const simpleRuntime = fakeRuntime(task.id, {
+      provider: CUSTOM_LOCAL_PROVIDER,
+      id: "local-worker-fast",
+    });
+
+    expect(h.failover.canHandleRestrictedSelfEscalation(simpleRuntime)).toBe(true);
+    expect(
+      await h.failover.handleRestrictedImplementerStuck(simpleRuntime, "self-escalated"),
+    ).toBe("escalated");
+    expect(h.recoverContext).not.toHaveBeenCalled();
+    expect(h.requestMove).toHaveBeenCalledWith(task.id, {
+      by: "firstmate",
+      model: MEDIUM_WORKER_KEY,
+    });
+    expect(h.tasks.get(task.id)?.shape?.restricted).toBe(true);
+
+    // NORMAL worker also consults sources and self-escalates -> moves directly to HARD planner.
+    h.tasks.placement.recordConversation(task.id, {
+      model: { provider: CUSTOM_LOCAL_PROVIDER, id: "local-worker-medium" },
+    });
+    const mediumRuntime = fakeRuntime(task.id, {
+      provider: CUSTOM_LOCAL_PROVIDER,
+      id: "local-worker-medium",
+    });
+    expect(h.failover.canHandleRestrictedSelfEscalation(mediumRuntime)).toBe(true);
+    expect(
+      await h.failover.handleRestrictedImplementerStuck(mediumRuntime, "self-escalated"),
+    ).toBe("escalated");
+    expect(h.requestMove).toHaveBeenLastCalledWith(task.id, {
+      by: "firstmate",
+      model: PLANNER_KEY,
+    });
+
+    // Once on HARD planner, no further self-escalation applies.
+    h.tasks.placement.recordConversation(task.id, {
+      model: { provider: CUSTOM_PLANNER_PROVIDER, id: "uncensored-planner" },
+    });
+    const plannerRuntime = fakeRuntime(task.id, {
+      provider: CUSTOM_PLANNER_PROVIDER,
+      id: "uncensored-planner",
+    });
+    expect(h.failover.canHandleRestrictedSelfEscalation(plannerRuntime)).toBe(false);
+  });
+
+  it("escalates immediately when a local restricted worker is unreachable instead of wasting fresh retries", async () => {
+    expect(classifyLocalWorkerFailure("The server could not be reached.")).toBe("unreachable");
+    expect(classifyLocalWorkerFailure("connect ECONNREFUSED 127.0.0.1:8080")).toBe("unreachable");
+    expect(classifyLocalWorkerFailure("Turn timed out after 8 minutes")).toBe("transient");
+    expect(classifyLocalWorkerFailure("SyntaxError: unexpected token")).toBeUndefined();
+
+    const h = buildHarness({
+      fallbacks: [],
+      restrictedModels: [],
+      restrictedOnlyOfferings: [PLANNER_KEY, MEDIUM_WORKER_KEY],
+      restrictedCrewPlanners: [],
+      restrictedCrewImplementers: [],
+      autoSameLevelFailover: true,
+      autoReturnToPrimary: true,
+      restrictedImplementerFreshRetries: 2,
+    });
+
+    const task = h.tasks.create({
+      id: "sec-unreachable-local",
+      kind: "work",
+      title: "Local worker offline test",
+      prompt: "Run verification",
+      status: "active",
+      shape: { kind: "chore" },
+    });
+    h.tasks.placement.recordConversation(task.id, {
+      model: { provider: CUSTOM_LOCAL_PROVIDER, id: "local-worker-medium" },
+    });
+    const mediumRuntime = fakeRuntime(task.id, {
+      provider: CUSTOM_LOCAL_PROVIDER,
+      id: "local-worker-medium",
+    });
+
+    expect(
+      await h.failover.handleRestrictedImplementerStuck(mediumRuntime, "unreachable"),
+    ).toBe("escalated");
+    expect(h.recoverContext).not.toHaveBeenCalled();
+    expect(h.requestMove).toHaveBeenCalledWith(task.id, {
       by: "firstmate",
       model: PLANNER_KEY,
     });

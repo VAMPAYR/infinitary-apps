@@ -4,7 +4,11 @@ import type { CutOff } from "@shared/authFailure";
 import type { TurnImage } from "@shared/cards";
 import { isRepairAssessment } from "@shared/checkRepair";
 import { reportSummary } from "@shared/feed";
-import { looksLikeSafetyRefusal } from "@shared/firstmateResilience";
+import {
+  classifyLocalWorkerFailure,
+  looksLikeRestrictedEscalationRequest,
+  looksLikeSafetyRefusal,
+} from "@shared/firstmateResilience";
 import { englishOf, said, saidLine } from "@shared/i18n/said";
 import {
   isProviderRefusal,
@@ -1248,6 +1252,10 @@ export class CrewTurns {
         !signInFailure &&
         !cutOff &&
         (modelRefused !== undefined || looksLikeSafetyRefusal(turnError));
+      const localFailure = !signInFailure && !cutOff ? classifyLocalWorkerFailure(turnError) : undefined;
+      const localWorkerUnreachable =
+        localFailure === "unreachable" ||
+        (localFailure === "transient" && (retry?.failures ?? 0) >= 2);
       if (isSafetyError && this.failover.canHandleSafetyRefusal(task)) {
         resilienceOwned = true;
         void this.failover.handleSafetyRefusal(task, turnError).then((moved) => {
@@ -1255,6 +1263,18 @@ export class CrewTurns {
             this.core.routeCrewEvent(task.id, failedOp, "agent");
           }
         });
+      } else if (
+        localWorkerUnreachable &&
+        this.failover.canHandleRestrictedSelfEscalation(task)
+      ) {
+        resilienceOwned = true;
+        void this.failover
+          .handleRestrictedImplementerStuck(task, "unreachable")
+          .then((outcome) => {
+            if (outcome === "none" && firstFailure && !accountTells && !toldForAccount) {
+              this.core.routeCrewEvent(task.id, failedOp, "agent");
+            }
+          });
       } else if (
         (stuck || (overflowed && !recoverContext)) &&
         this.failover.canHandleRestrictedStuck(task)
@@ -1366,6 +1386,20 @@ export class CrewTurns {
           this.sorting.sortReport(task, report, { filed, withdrawn, relayed, closingText }, declared);
         }
       });
+    } else if (
+      report &&
+      declared?.finished !== true &&
+      looksLikeRestrictedEscalationRequest(report) &&
+      this.failover.canHandleRestrictedSelfEscalation(task)
+    ) {
+      resilienceOwned = true;
+      void this.failover
+        .handleRestrictedImplementerStuck(task, "self-escalated")
+        .then((outcome) => {
+          if (outcome === "none") {
+            this.sorting.sortReport(task, report, { filed, withdrawn, relayed, closingText }, declared);
+          }
+        });
     } else if (report) {
       this.sorting.sortReport(task, report, { filed, withdrawn, relayed, closingText }, declared);
     }

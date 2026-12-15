@@ -64,7 +64,7 @@ export class ResilientCrewFailover {
    * stepwise to `medium` (`NORMAL`) before cloud `high` (`HARD`) planners.
    */
   isSimpleRestrictedWorker(record: TaskRecord, currentKey: string | undefined): boolean {
-    if (record.shape?.restricted !== true || !currentKey) return false;
+    if (!currentKey) return false;
     const settings = this.resilience();
     if (!settings.restrictedOnlyOfferings.includes(currentKey)) return false;
     const slots = this.slotsOf(currentKey);
@@ -79,9 +79,11 @@ export class ResilientCrewFailover {
   /**
    * Whether `record` is currently executing on a lower-tier restricted
    * worker (`SIMPLE` or `NORMAL`) rather than a `HARD` restricted planner.
+   * Matches both tasks stamped `shape.restricted = true` and tasks directly
+   * assigned onto a configured restricted-only lower-tier worker.
    */
   isRestrictedImplementer(record: TaskRecord, currentKey: string | undefined): boolean {
-    if (record.shape?.restricted !== true || !currentKey) return false;
+    if (!currentKey) return false;
     const settings = this.resilience();
     const cfgImplementers = new Set(
       settings.restrictedCrewImplementers.map((ref) => offeringKey(ref)),
@@ -192,6 +194,20 @@ export class ResilientCrewFailover {
     const retries = record.shape?.restricted_retries ?? 0;
     const maxRetries = this.resilience().restrictedImplementerFreshRetries;
     if (retries < maxRetries) return true;
+    return this.pickEscalationTarget(record, currentKey) !== undefined;
+  }
+
+  /**
+   * Synchronous pre-check for a lower-tier restricted worker that explicitly
+   * requested escalation to the next tier (`SIMPLE -> NORMAL -> HARD`) after
+   * consulting local sources.
+   */
+  canHandleRestrictedSelfEscalation(task: TaskRuntime): boolean {
+    if (this.inFlight.has(task.id)) return false;
+    const record = this.core.options.tasks.get(task.id);
+    if (!record || TaskService.isClosed(record)) return false;
+    const currentKey = this.currentModelKey(record, task);
+    if (!this.isRestrictedImplementer(record, currentKey)) return false;
     return this.pickEscalationTarget(record, currentKey) !== undefined;
   }
 
@@ -326,12 +342,13 @@ export class ResilientCrewFailover {
 
   /**
    * Retry a stuck or context-exhausted restricted implementer in a fresh
-   * conversation first (`restrictedImplementerFreshRetries`); if it gets stuck
-   * again, automatically escalate it to the `HARD` restricted planner.
+   * conversation first (`restrictedImplementerFreshRetries`); if it stays stuck
+   * or explicitly requests escalation (`self-escalated`) after checking local
+   * sources, escalate stepwise (`SIMPLE -> NORMAL -> HARD`).
    */
   async handleRestrictedImplementerStuck(
     task: TaskRuntime,
-    reason: "stuck" | "overflow",
+    reason: "stuck" | "overflow" | "self-escalated" | "unreachable",
   ): Promise<"retried" | "escalated" | "none"> {
     if (this.core.disposed() || this.inFlight.has(task.id)) return "none";
     const record = this.core.options.tasks.get(task.id);
@@ -343,8 +360,10 @@ export class ResilientCrewFailover {
 
     this.inFlight.add(task.id);
     try {
-      if (retries < maxRetries) {
+      const skipFreshRetry = reason === "self-escalated" || reason === "unreachable";
+      if (!skipFreshRetry && retries < maxRetries) {
         this.core.options.tasks.placement.setRestrictedState(task.id, {
+          restricted: true,
           restricted_retries: retries + 1,
         });
         this.core.options.inbox.unstick(task.id);
@@ -358,9 +377,10 @@ export class ResilientCrewFailover {
       }
       const escalation = this.pickEscalationTarget(record, currentKey);
       if (!escalation) return "none";
-      if (escalation.steppedToMedium) {
-        this.core.options.tasks.placement.setRestrictedState(task.id, { restricted_retries: 0 });
-      }
+      this.core.options.tasks.placement.setRestrictedState(task.id, {
+        restricted: true,
+        ...(escalation.steppedToMedium ? { restricted_retries: 0 } : {}),
+      });
       this.core.options.inbox.unstick(task.id);
       this.core.options.inbox.movedProvider(task.id);
       const moved = await this.core.moves.requestMove(task.id, {
@@ -373,10 +393,16 @@ export class ResilientCrewFailover {
         parsed.provider && parsed.id
           ? this.core.turns.modelName({ provider: parsed.provider, id: parsed.id })
           : escalation.key;
+      const noteText =
+        reason === "self-escalated"
+          ? `Restricted worker on ${record.key || record.id} requested escalation after checking sources; handed off automatically to ${label}.`
+          : reason === "unreachable"
+            ? `Restricted worker on ${record.key || record.id} was unreachable or timed out repeatedly; escalated automatically to ${label}.`
+            : `Restricted worker on ${record.key || record.id} stayed stuck after fresh-chat retry; escalated automatically to ${label}.`;
       this.core.options.broadcastEvent({
         type: "firstmate_note",
         taskId: task.id,
-        text: `Restricted worker on ${record.key || record.id} stayed stuck after fresh-chat retry; escalated automatically to ${label}.`,
+        text: noteText,
       });
       return "escalated";
     } catch (caught) {
