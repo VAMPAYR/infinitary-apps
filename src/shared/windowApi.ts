@@ -78,6 +78,7 @@ import type { CrewCounts, FmEvent } from "./events";
 import type { FeedLine } from "./feed";
 import type { FileViewAnswer } from "./fileViewer";
 import type { MoveLeave } from "./firstMateRoles";
+import type { FirstmateResilienceSettings } from "./firstmateResilience";
 import type { FirstMatesView, ShowFirstMateAnswer } from "./firstMates";
 import type { CrewWord, FirstRunView } from "./firstRun";
 import type {
@@ -1041,6 +1042,10 @@ export type FirstmateApi = {
     setRouting: (settings: RoutingSettings) => Promise<RoutingSettings>;
     getFirstmateModel: () => Promise<PiModelRefView | null>;
     setFirstmateModel: (model: PiModelRefView | null) => Promise<PiModelRefView | null>;
+    getFirstmateResilience: () => Promise<FirstmateResilienceSettings>;
+    setFirstmateResilience: (
+      settings: FirstmateResilienceSettings,
+    ) => Promise<FirstmateResilienceSettings>;
     getFirstmateAccount: () => Promise<string | null>;
     setFirstmateAccount: (accountId: string | null) => Promise<string | null>;
     /**

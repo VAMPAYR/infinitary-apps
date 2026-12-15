@@ -171,6 +171,10 @@ export const REQUEST_COPY = {
     fallback: "Could not change Firstmate's model. Please try again.",
     prefix: "Could not change Firstmate's model: ",
   },
+  "inf:settings:firstmate-resilience:set": {
+    fallback: "Could not save failover and restricted-routing settings. Please try again.",
+    prefix: "Could not save failover and restricted-routing settings: ",
+  },
   "inf:settings:appearance:set": APPEARANCE_SAVE,
   // Remove in Settings saves the look the same way.
   "inf:settings:own-list:remove": APPEARANCE_SAVE,

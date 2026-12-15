@@ -7,6 +7,7 @@ import type { ActionName } from "@shared/actions";
 import type { AttachmentRef } from "@shared/attachments";
 import { AUTOMATIC_EMOTE_WORDS, type HostReplyEmote } from "@shared/emotes";
 import { isFeedbackRequest } from "@shared/feedback";
+import { looksLikeSafetyRefusal } from "@shared/firstmateResilience";
 import type { LastTurnReply } from "@shared/lastTurn";
 import { ridingAndMore } from "@shared/pictureSets";
 import { plainProblem } from "@shared/plainProblem";
@@ -633,6 +634,21 @@ export class FirstmateAgent {
       ? await this.sourceRead.forCaptain()
       : undefined;
     if (this.disposed || this.takeBacks.dropped(ask.id)) return;
+    if (!this.running && !this.seat.session?.isStreaming()) {
+      const aboutCardTaskId = aboutCardId
+        ? this.options.supervisor.cards.get(aboutCardId)?.taskId
+        : undefined;
+      const restrictedTaskId = hintTaskId ?? aboutCardTaskId;
+      if (
+        restrictedTaskId &&
+        this.options.tasks.get(restrictedTaskId)?.shape?.restricted === true
+      ) {
+        await this.seat.ensureRestrictedSeat();
+      } else if (this.seat.isOnRestrictedTemporarySeat()) {
+        await this.seat.restoreFromRestrictedIfNormal();
+      }
+      if (this.disposed || this.takeBacks.dropped(ask.id)) return;
+    }
     const session = await this.seat.ensureSession();
     if (this.takeBacks.dropped(ask.id)) return;
     if (!session && this.seat.pausedAtAttach) {
@@ -1106,6 +1122,11 @@ export class FirstmateAgent {
     return this.seat.applyModelSetting(model);
   }
 
+  /** Re-evaluate First Mate failover chains after resilience settings change. */
+  onResilienceSettingsChanged(): void {
+    this.seat.onResilienceSettingsChanged();
+  }
+
   /** The captain's Recheck allowance (`FirstmateSeat.recheckAllowance`). */
   recheckAllowance(options: { fromCard?: boolean } = {}): Promise<QuotaSnapshotView | undefined> {
     return this.seat.recheckAllowance(options);
@@ -1431,9 +1452,18 @@ export class FirstmateAgent {
     const failed = end.failure !== undefined;
     const cutOff = end.failure?.cutOff;
     const pausing = end.failure?.pausing ?? false;
+    const safetyRefusalError = failed && looksLikeSafetyRefusal(end.failure?.error);
+    const safetyRefusalReply =
+      !failed &&
+      this.turn.tools.length === 0 &&
+      looksLikeSafetyRefusal(this.turn.closingText);
+    const escalatingRestricted =
+      (safetyRefusalError || safetyRefusalReply) && this.seat.canEscalateRestricted();
     if (inboxRows && inboxRows.length > 0) {
       const ids = inboxRows.map((row) => row.id);
-      if (end.kind === "failed") {
+      if (escalatingRestricted) {
+        this.options.inbox.releaseAfterProviderFailure(ids, {});
+      } else if (end.kind === "failed") {
         this.options.inbox.releaseAfterProviderFailure(
           ids,
           cutOff?.resetsAt !== undefined ? { notBefore: cutOff.resetsAt } : {},
@@ -1453,30 +1483,38 @@ export class FirstmateAgent {
         this.options.inbox.ack(ids);
       }
       // A Start this turn read and did not start begins as it is.
-      const began = this.options.supervisor.hostOps.firstmateTurnEnded(ids, end.kind);
-      this.options.inbox.ack(began);
+      if (!escalatingRestricted) {
+        const began = this.options.supervisor.hostOps.firstmateTurnEnded(ids, end.kind);
+        this.options.inbox.ack(began);
+      }
     }
     // The provider answered: whatever was backing off on this lane is due now.
-    if (!failed) this.options.inbox.endOutage(FIRSTMATE_RECIPIENT);
+    if (!failed && !escalatingRestricted) {
+      this.options.inbox.endOutage(FIRSTMATE_RECIPIENT);
+      this.seat.noteCleanTurn();
+    }
     // The captain's live words ride no row until here.
     const live = this.turn.liveCaptain;
     this.turn.liveCaptain = undefined;
-    if (failed) {
+    if (failed || escalatingRestricted) {
       // Retry drains the original words, never re-sends them. A thrown
       // turn's unread tail still uses redeliverUndeliveredSteers below.
       const words = [
         ...(live ? [live] : []),
         ...this.acceptedSteers.filter(
           (entry) =>
-            end.kind !== "broke" || pausing || (entry.askId && this.turn.read.has(entry.askId)),
+            end.kind !== "broke" ||
+            pausing ||
+            escalatingRestricted ||
+            (entry.askId && this.turn.read.has(entry.askId)),
         ),
       ];
       this.acceptedSteers =
-        end.kind === "broke" && !pausing
+        end.kind === "broke" && !pausing && !escalatingRestricted
           ? this.acceptedSteers.filter((entry) => !entry.askId || !this.turn.read.has(entry.askId))
           : [];
       const ids = words.map((entry) => this.park(entry));
-      if (!pausing) {
+      if (!pausing && !escalatingRestricted) {
         this.options.inbox.markDelivered(ids);
         this.options.inbox.releaseAfterProviderFailure(
           ids,
@@ -1593,17 +1631,19 @@ export class FirstmateAgent {
       failed && cutOff?.class === "signed_out" && this.seat.boundAccountId
         ? this.options.flagship?.accessOf(this.seat.boundAccountId)
         : undefined;
-    this.replyToLastMessage(
-      [...this.turn.read],
-      failed
-        ? plainProblem(
-            end.failure?.error,
-            cutOff ? { cutOff, ...(access ? { access } : {}) } : undefined,
-          )
-        : undefined,
-    );
+    if (!escalatingRestricted) {
+      this.replyToLastMessage(
+        [...this.turn.read],
+        failed
+          ? plainProblem(
+              end.failure?.error,
+              cutOff ? { cutOff, ...(access ? { access } : {}) } : undefined,
+            )
+          : undefined,
+      );
+    }
     this.options.broadcastEvent({ type: "firstmate_state", busy: false });
-    if (!failed && threadAnswer) {
+    if (!failed && !escalatingRestricted && threadAnswer) {
       for (const cardId of repliedUnder) {
         try {
           if (this.options.supervisor.cards.recordFirstmateThreadAnswer(cardId, threadAnswer)) {
@@ -1622,14 +1662,42 @@ export class FirstmateAgent {
     // this turn read is judged by what took effect after it.
     const unread = [...this.unreadAsks];
     this.unreadAsks.clear();
-    this.delivery.endTurn({ asks: readAsks, held: failed || pausing, unread });
+    this.delivery.endTurn({
+      asks: readAsks,
+      held: failed || pausing || escalatingRestricted,
+      unread,
+    });
     this.takeBacks.ended(readAsks);
     this.turn.pendingReads = [];
     this.turn.read.clear();
     this.sourceRead.turnEnded();
-    // A cut-off pauses the seat now, not when the next row falls due.
-    if (pausing) void this.admitAfterCutOff();
-    else void this.drainInbox();
+    // Automatic restricted escalation or backup failover takes precedence over waiting.
+    if (escalatingRestricted) {
+      void this.escalateToRestrictedSeat();
+    } else if (pausing) {
+      void this.admitAfterCutOff();
+    } else if (failed && !recoverContext && this.seat.hasFallbacks()) {
+      void this.failoverAfterProviderError();
+    } else {
+      void this.drainInbox();
+    }
+  }
+
+  private async escalateToRestrictedSeat(): Promise<void> {
+    if (this.disposed || this.running) return;
+    const next = await this.seat.ensureRestrictedSeat(true);
+    if (next) {
+      this.options.inbox.movedProvider(FIRSTMATE_RECIPIENT);
+      void this.drainInbox();
+    }
+  }
+
+  private async failoverAfterProviderError(): Promise<void> {
+    if (this.disposed || this.running) return;
+    const next = await this.seat.tryAutoFallback(this.seat.boundAccountId, "refused");
+    if (next) {
+      void this.drainInbox();
+    }
   }
 
   /**

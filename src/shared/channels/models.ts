@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { crewSpeedSchema } from "../crewSpeed";
+import { firstmateResilienceSettingsSchema } from "../firstmateResilience";
 import { localOrchestratorSettingSchema, localOrchestratorViewSchema } from "../localOrchestrator";
 import { modelCheckSchema } from "../modelCheck";
 import { modelSlotsViewSchema, reasoningChoiceSchema, slotSchema } from "../modelSlots";
@@ -93,6 +94,20 @@ export const modelChannels = {
     reach: "views",
     request: z.tuple([piModelRefViewSchema.nullable()]),
     response: piModelRefViewSchema.nullable(),
+  },
+  "inf:settings:firstmate-resilience:get": {
+    effect: "read",
+    surface: "core",
+    reach: "views",
+    request: z.tuple([]),
+    response: firstmateResilienceSettingsSchema,
+  },
+  "inf:settings:firstmate-resilience:set": {
+    effect: "change",
+    surface: "core",
+    reach: "views",
+    request: z.tuple([firstmateResilienceSettingsSchema]),
+    response: firstmateResilienceSettingsSchema,
   },
   // The dev-only local seat (roadmap 1.7): a packaged build answers
   // `available: false` and refuses the write; docs/local-orchestrator.md.

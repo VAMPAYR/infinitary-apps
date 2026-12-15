@@ -143,6 +143,16 @@ export type RoutingInput = {
    * otherwise the ladder chooses as if it were not set, saying why.
    */
   prefer?: PiModelRef;
+  /**
+   * Whether the task being routed is restricted/safety-blocked: restricted
+   * tasks unlock and prioritize offerings listed in `restrictedOnlyKeys`.
+   */
+  restricted?: boolean;
+  /**
+   * Offering keys (`provider/id`) placed on the Models board as Restricted-only:
+   * skipped automatically for ordinary tasks and prioritized for restricted tasks.
+   */
+  restrictedOnlyKeys?: ReadonlySet<string>;
 };
 
 export type RoutingDecision = {
@@ -393,6 +403,7 @@ export function preferenceMissKind(
   if (!served) return "unserved";
   if (input.slotted && !input.slotted.some((model) => `${model.provider}/${model.id}` === key))
     return "unplaced";
+  if (!input.restricted && input.restrictedOnlyKeys?.has(key)) return "unplaced";
   const row = input.catalog.find((model) => servedModelKey(model) === servedModelKey(ref));
   if (row && allowanceSpent(row)) return "spent";
   const capability = input.capabilityFor?.(ref);
@@ -534,8 +545,10 @@ export function route(input: RoutingInput): RoutingDecision {
           (ref) => isOfferedProvider(ref.provider) && isSensedProvider(ref.provider),
         )
       : [];
-  const placedHere = [...input.available, ...(input.unowned ?? [])].filter((ref) =>
-    slotsOf(ref)?.includes(bucket),
+  const placedHere = [...input.available, ...(input.unowned ?? [])].filter(
+    (ref) =>
+      slotsOf(ref)?.includes(bucket) &&
+      (input.restricted || !input.restrictedOnlyKeys?.has(`${ref.provider}/${ref.id}`)),
   );
   // What the slot asked for holds, said beside a fallback or nothing served.
   const askedSlot =
@@ -570,6 +583,12 @@ export function route(input: RoutingInput): RoutingDecision {
         return [];
       }
       if (!memberSlots.includes(candidateSlot)) return [];
+      const refKey = `${ref.provider}/${ref.id}`;
+      if (!input.restricted && input.restrictedOnlyKeys?.has(refKey)) {
+        skipped.push(`skipped ${refKey}: restricted-only`);
+        mark(ref, "skipped: restricted-only", "cannot-serve");
+        return [];
+      }
       // A spent allowance stays out unless its account keeps going on
       // credits: then it routes in the last band (INF-4104 piece 2).
       if (allowanceSpent(model)) {
@@ -602,6 +621,12 @@ export function route(input: RoutingInput): RoutingDecision {
       if (seenExtra.has(key) || catalogKeys.has(key)) continue;
       if (!slots?.get(key)?.includes(candidateSlot)) continue;
       seenExtra.add(key);
+      if (!input.restricted && input.restrictedOnlyKeys?.has(key)) {
+        skipped.push(`skipped ${key}: restricted-only`);
+        // i18n-exempt: the routing engine's saved status, never shown
+        markExtra(ref, "skipped: restricted-only", "cannot-serve");
+        continue;
+      }
       const miss = capabilityMiss({
         ref,
         ...(input.needs ? { needs: input.needs } : {}),
@@ -625,14 +650,26 @@ export function route(input: RoutingInput): RoutingDecision {
       });
     }
     if (inSlot.length === 0) continue;
+    // Restricted tasks prioritize models marked Restricted-only at this slot
+    // (planning at high, grounded implementation at medium, bounded chores at low).
+    let slotPool = inSlot;
+    if (input.restricted && input.restrictedOnlyKeys && input.restrictedOnlyKeys.size > 0) {
+      const restrictedInSlot = inSlot.filter((entry) =>
+        input.restrictedOnlyKeys!.has(`${entry.ref.provider}/${entry.ref.id}`),
+      );
+      if (restrictedInSlot.length > 0) {
+        slotPool = restrictedInSlot;
+        reasons.push(`restricted task: prioritized restricted-only models at ${candidateSlot}`);
+      }
+    }
     // Reviewer placement (R9): another provider at this slot when one can
     // serve, else the avoided one with the fallback on the record. The
     // exception (INF-9161): every other provider's model here is at or
     // below the near-floor or on credits while one of the builder's is
     // above it, so the review stays on the builder's provider.
     const avoid = input.avoidProvider;
-    const elsewhere = avoid ? inSlot.filter((entry) => entry.ref.provider !== avoid) : inSlot;
-    const builders = avoid ? inSlot.filter((entry) => entry.ref.provider === avoid) : [];
+    const elsewhere = avoid ? slotPool.filter((entry) => entry.ref.provider !== avoid) : slotPool;
+    const builders = avoid ? slotPool.filter((entry) => entry.ref.provider === avoid) : [];
     // With a builder-provider model above the floor, the review leaves every
     // other provider's model at or below it: it goes to another provider's
     // model above the floor or unread, else stays on the builder's.
@@ -654,7 +691,7 @@ export function route(input: RoutingInput): RoutingDecision {
           `rule R9: left out the other providers' models at ${candidateSlot} at or below the near-floor or on credits`,
         );
     }
-    for (const entry of inSlot) {
+    for (const entry of slotPool) {
       if (
         (leaves && elsewhere.includes(entry) && !roomy.includes(entry)) ||
         (kept && atFloor(entry.model))
@@ -671,7 +708,7 @@ export function route(input: RoutingInput): RoutingDecision {
       ? builders.filter((entry) => aboveFloor(entry.model))
       : roomy.length > 0
         ? roomy
-        : inSlot;
+        : slotPool;
     const ranked = [...pool].sort((a, b) => compareBandRank(a.model, b.model));
     let chosen = ranked[0] as (typeof ranked)[number];
     // Recency overrides only inside the leader's band, so a newer id never

@@ -495,6 +495,11 @@ export class Router {
             (allowanceless(ref) || unownedKeys.has(`${ref.provider}/${ref.id}`)),
         )
       : [];
+    const resilience = this.options.settings.getFirstmateResilience();
+    const restrictedOnlyKeys =
+      resilience.restrictedOnlyOfferings.length > 0
+        ? new Set(resilience.restrictedOnlyOfferings)
+        : undefined;
     const input: RoutingInput = {
       catalog,
       available,
@@ -504,6 +509,8 @@ export class Router {
       ...(bucket ? { bucket } : {}),
       ...(this.options.capabilityFor ? { capabilityFor: this.options.capabilityFor } : {}),
       ...(options.avoidProvider ? { avoidProvider: options.avoidProvider } : {}),
+      ...(shape.restricted === true ? { restricted: true } : {}),
+      ...(restrictedOnlyKeys ? { restrictedOnlyKeys } : {}),
       ...(turnTakers.length >= 2
         ? { turns: { lastPicked: this.options.decisions.lastChosenIds(turnTakers) } }
         : {}),
@@ -775,6 +782,7 @@ export class Router {
     const available = this.options.availableModels();
     return JSON.stringify([
       this.options.settings.getRoutingSettings(),
+      this.options.settings.getFirstmateResilience().restrictedOnlyOfferings,
       this.options.poolRead?.() ?? null,
       this.options.slots?.state() ?? null,
       (this.options.quota.latestModels()?.models ?? []).map(

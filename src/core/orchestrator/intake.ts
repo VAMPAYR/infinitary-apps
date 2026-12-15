@@ -441,12 +441,18 @@ export class TaskIntake {
     if (input.shape?.unsafe_data_reader && placement.personal)
       throw new Error(`${NOTHING_SPAWNED} ${UNSAFE_DATA_READER_PROJECT}`);
     const crewStarted = this.crewStarted(input.shape, input.origin);
+    const inheritedRestricted = this.inheritsRestricted(
+      input.shape,
+      placement.parentId,
+      escalation?.previous,
+    );
     const shape = withDeliverable(
       {
         ...workShape(this.options.tasks, input.shape, escalation),
         ...crewStarted,
         ...handOff,
         ...(runsOnAsk ? { runs_on_ask: runsOnAsk } : {}),
+        ...(inheritedRestricted ? { restricted: true } : {}),
       },
       intent,
     );
@@ -618,6 +624,7 @@ export class TaskIntake {
       // i18n-exempt: served to the first mate's tool, never shown to a person
       throw new TaskGraphRefusal(`Nothing was filed. ${UNSAFE_DATA_READER_PROJECT}`);
     const crewStarted = this.crewStarted(input.shape, input.origin);
+    const inheritedRestricted = this.inheritsRestricted(input.shape, placement.parentId);
     const planned = {
       ...workShape(this.options.tasks, input.shape),
       ...crewStarted,
@@ -628,6 +635,7 @@ export class TaskIntake {
       ...(moment ? { side_effect_moment: moment } : {}),
       ...(momentTag ? { side_effect_tag: momentTag } : {}),
       ...(program ? { program } : {}),
+      ...(inheritedRestricted ? { restricted: true } : {}),
     };
     let shape: WorkShape;
     try {
@@ -684,6 +692,20 @@ export class TaskIntake {
     // A when-ready plan with nothing in its way starts on this very sweep.
     void this.host.sweepGates(this.host.now());
     return record;
+  }
+
+  /** Whether a new task inherits `restricted: true` from its basis, parent, or escalated attempt. */
+  private inheritsRestricted(
+    shapeAsk: WorkShapeAsk | undefined,
+    parentId: string | undefined,
+    previous?: TaskRecord,
+  ): boolean {
+    if (previous?.shape?.restricted === true) return true;
+    if (parentId && this.options.tasks.get(parentId)?.shape?.restricted === true) return true;
+    const basisRef = shapeAsk?.basis?.trim();
+    if (!basisRef) return false;
+    const basisTask = this.options.tasks.get(basisRef) ?? this.options.tasks.byKey(basisRef);
+    return basisTask?.shape?.restricted === true;
   }
 
   /** The feed line for each row plan() filed, and the crew counts once. */

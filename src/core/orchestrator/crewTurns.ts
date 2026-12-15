@@ -4,6 +4,7 @@ import type { CutOff } from "@shared/authFailure";
 import type { TurnImage } from "@shared/cards";
 import { isRepairAssessment } from "@shared/checkRepair";
 import { reportSummary } from "@shared/feed";
+import { looksLikeSafetyRefusal } from "@shared/firstmateResilience";
 import { englishOf, said, saidLine } from "@shared/i18n/said";
 import {
   isProviderRefusal,
@@ -50,6 +51,7 @@ import { closingWords } from "./readerData";
 import { implausibleReport } from "./reportPlausibility";
 import { sortReport } from "./reportSort";
 import { ReportSorting, relayRecovery } from "./reportSorting";
+import { ResilientCrewFailover } from "./resilientCrewFailover";
 import { approvalLeftOut, boundLeftOut, endTurnLeftOut, releaseLeftOut } from "./useOnHold";
 import {
   batchWakeKind,
@@ -116,11 +118,18 @@ export class CrewTurns {
   private readonly sorting: ReportSorting;
   private readonly renewals: CrewRenewals;
   private readonly serving: CrewServing;
+  private readonly failover: ResilientCrewFailover;
 
   constructor(private readonly core: CrewCore) {
     this.sorting = new ReportSorting(core);
     this.renewals = new CrewRenewals(core);
     this.serving = new CrewServing(core);
+    this.failover = new ResilientCrewFailover(core, this.renewals);
+  }
+
+  /** Sweep active tasks on spent providers for automatic same-level failover. */
+  reconcileNoHeadroomTasks(): void {
+    this.failover.reconcileNoHeadroomTasks();
   }
 
   /**
@@ -1200,6 +1209,7 @@ export class CrewTurns {
       this.core.facts.isPersonalTask(task.id)
         ? this.commitLiveTurn(task, report, personal)
         : undefined;
+    let resilienceOwned = false;
     if (turnError) {
       // A provider-failed turn: the session lives and stays steerable, but
       // the failure is never reported as an empty report. The feed line
@@ -1234,7 +1244,40 @@ export class CrewTurns {
                 : {}),
             },
           };
-      if (signInFailure) {
+      const isSafetyError =
+        !signInFailure &&
+        !cutOff &&
+        (modelRefused !== undefined || looksLikeSafetyRefusal(turnError));
+      if (isSafetyError && this.failover.canHandleSafetyRefusal(task)) {
+        resilienceOwned = true;
+        void this.failover.handleSafetyRefusal(task, turnError).then((moved) => {
+          if (!moved && firstFailure && !accountTells && !toldForAccount) {
+            this.core.routeCrewEvent(task.id, failedOp, "agent");
+          }
+        });
+      } else if (
+        (stuck || (overflowed && !recoverContext)) &&
+        this.failover.canHandleRestrictedStuck(task)
+      ) {
+        resilienceOwned = true;
+        void this.failover
+          .handleRestrictedImplementerStuck(task, stuck ? "stuck" : "overflow")
+          .then((outcome) => {
+            if (outcome === "none") {
+              if (stuck && !accountTells && !stuckToldElsewhere) {
+                void this.renewals.tellStuck(
+                  task,
+                  error,
+                  retry?.since ?? this.core.now(),
+                  released?.refusals ?? 0,
+                  serverReason,
+                );
+              } else if (firstFailure && !accountTells && !toldForAccount) {
+                this.core.routeCrewEvent(task.id, failedOp, "agent");
+              }
+            }
+          });
+      } else if (signInFailure) {
         if (!accountTells) this.core.hooks().notifyOp(failedOp, "agent", task.id);
         // Auth-required is never silent (docs/architecture.md section 6): a
         // decision card offers the way back to a signed-in provider. Its
@@ -1262,6 +1305,9 @@ export class CrewTurns {
         );
       } else if (firstFailure && !accountTells && !toldForAccount) {
         this.core.routeCrewEvent(task.id, failedOp, "agent");
+      }
+      if (cutOff?.class === "no_headroom") {
+        void this.failover.handleSameLevelQuotaFailover(task.id);
       }
     } else if (options.interrupted) {
       // The Firstmate asked for this interrupt (interrupt_crewmate is its
@@ -1308,12 +1354,24 @@ export class CrewTurns {
             declared,
           );
       });
+    } else if (
+      report &&
+      declared?.finished !== true &&
+      looksLikeSafetyRefusal(report) &&
+      this.failover.canHandleSafetyRefusal(task)
+    ) {
+      resilienceOwned = true;
+      void this.failover.handleSafetyRefusal(task, report).then((moved) => {
+        if (!moved) {
+          this.sorting.sortReport(task, report, { filed, withdrawn, relayed, closingText }, declared);
+        }
+      });
     } else if (report) {
       this.sorting.sortReport(task, report, { filed, withdrawn, relayed, closingText }, declared);
     }
-    if (!turnError && !options.interrupted && !paused && !quiet)
+    if (!turnError && !options.interrupted && !paused && !quiet && !resilienceOwned)
       this.askForCheckBack(task, declared);
-    this.afterTurn(task, recoverContext);
+    this.afterTurn(task, recoverContext, resilienceOwned);
   }
 
   /**
@@ -1328,12 +1386,12 @@ export class CrewTurns {
   }
 
   /** Every idle boundary hands off its deferred work through this one exit. */
-  private afterTurn(task: TaskRuntime, recoverContext = false): void {
+  private afterTurn(task: TaskRuntime, recoverContext = false, resilienceOwned = false): void {
     // A captured settle owns this idle boundary: the one waiting goes on now,
     // and no other queued guidance turn starts before its close/CI gates run.
     const settleWaited = this.core.settling.locks.turnEnded(task.id);
     const deliver = () => this.deliverPendingToTask(task, { announce: true });
-    if (settleWaited || this.core.options.tasks.get(task.id)?.pendingSettle) {
+    if (resilienceOwned || settleWaited || this.core.options.tasks.get(task.id)?.pendingSettle) {
       // The settle's own outcome speaks for this boundary.
     } else if (recoverContext) {
       void this.renewals.recoverContext(task);

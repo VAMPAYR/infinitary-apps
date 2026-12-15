@@ -24,6 +24,11 @@ import {
   dictationSettingsSchema,
 } from "@shared/dictation";
 import { EMPTY_FIRST_RUN, type FirstRunRecord, firstRunRecordSchema } from "@shared/firstRun";
+import {
+  DEFAULT_FIRSTMATE_RESILIENCE,
+  type FirstmateResilienceSettings,
+  normalizeFirstmateResilience,
+} from "@shared/firstmateResilience";
 import { fontChoicesSchema } from "@shared/fonts";
 import {
   approvedHookSchema,
@@ -122,6 +127,8 @@ const firstmateMovedFromSchema = z.object({
   accountId: z.string(),
   class: z.enum(["signed_out", "no_headroom", "refused", "client", "unavailable"]),
   offered: z.boolean().optional(),
+  model: piModelRefViewSchema.optional(),
+  autoMoved: z.boolean().optional(),
 });
 
 /** A check of existing tasks kept across a restart (`getTagCheck`). */
@@ -1376,6 +1383,24 @@ export class SettingsStore {
 
   setFirstmateModel(model: PiModelRefView | null): void {
     this.set("firstmate-model", model);
+  }
+
+  /**
+   * Optional resilience and restricted-task routing configuration (unlimited
+   * First Mate fallback chains, restricted-task First Mate chains,
+   * restricted-only crew model keys, and automatic failover switches).
+   */
+  getFirstmateResilience(): FirstmateResilienceSettings {
+    return this.projected("firstmate-resilience", () => {
+      const raw = this.get("firstmate-resilience");
+      return raw && typeof raw === "object"
+        ? normalizeFirstmateResilience(raw as Partial<FirstmateResilienceSettings>)
+        : DEFAULT_FIRSTMATE_RESILIENCE;
+    });
+  }
+
+  setFirstmateResilience(settings: FirstmateResilienceSettings): void {
+    this.set("firstmate-resilience", normalizeFirstmateResilience(settings));
   }
 
   /** Persist the model and its provider-compatible account as one attachment choice. */

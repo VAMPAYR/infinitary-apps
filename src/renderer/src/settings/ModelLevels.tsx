@@ -176,6 +176,8 @@ export function ModelLevels({
   alwaysUse,
   isPinned,
   onTogglePin,
+  isRestrictedOnly,
+  onToggleRestrictedOnly,
   onSetSlotMembership,
   onSetReasoning,
   onSetSpeed,
@@ -186,6 +188,9 @@ export function ModelLevels({
   alwaysUse: SlotModelView[];
   isPinned: (model: SlotModelView) => boolean;
   onTogglePin: (model: SlotModelView) => void;
+  /** Whether a model is marked Restricted-only (skipped on normal tasks, prioritized on restricted tasks). */
+  isRestrictedOnly?: (model: SlotModelView) => boolean;
+  onToggleRestrictedOnly?: (model: SlotModelView) => void;
   /** Resolves false when the write was refused, so a move stops after its first half. */
   onSetSlotMembership: (key: string, slot: Slot, on: boolean) => Promise<boolean>;
   onSetSpeed?: (key: string, speed: CrewSpeed) => Promise<boolean>;
@@ -343,6 +348,7 @@ export function ModelLevels({
           </span>
         )}
         {model.place && <span className="fm-models-place">{model.place}</span>}
+        {isRestrictedOnly?.(model) && <span className="fm-models-restricted">Restricted</span>}
         {model.isNew && <span className="fm-models-new">{m.settingsLevelsNew()}</span>}
       </>
     );
@@ -634,6 +640,22 @@ export function ModelLevels({
             onChange={() => onTogglePin(model)}
           />
         </div>
+        {onToggleRestrictedOnly && (
+          <div className="fm-models-panel-row">
+            <div>
+              <span>Restricted only</span>
+              <span>
+                Skipped for normal tasks; prioritized automatically when a task is restricted or
+                blocked.
+              </span>
+            </div>
+            <Switch
+              checked={isRestrictedOnly?.(model) ?? false}
+              aria-label={`Restricted only for ${model.label}`}
+              onChange={() => onToggleRestrictedOnly(model)}
+            />
+          </div>
+        )}
         <div className="fm-models-panel-row">
           <div>
             <span>{m.settingsLevelsRemoveAll()}</span>

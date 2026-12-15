@@ -168,14 +168,22 @@ export function startHomeRouting(options: {
       return [...home, ...computerBoardModels(computerSignIns.view?.() ?? [], home)];
     },
     quotaModels: () => quota.latestModels(),
-    // Pins and the Firstmate model keep a model listed like a slot does.
+    // Pins, the Firstmate model, and configured resilience/restricted chains keep models listed.
     kept: () => {
       const refs = settings.getRoutingSettings().pins.map((pin) => ({
         provider: servedProviderOf(pin.provider),
         id: pin.id,
       }));
       const firstmateModel = settings.getFirstmateModel();
-      return firstmateModel ? [...refs, firstmateModel] : refs;
+      const resilience = settings.getFirstmateResilience();
+      return [
+        ...refs,
+        ...(firstmateModel ? [firstmateModel] : []),
+        ...resilience.fallbacks,
+        ...resilience.restrictedModels,
+        ...resilience.restrictedCrewPlanners,
+        ...resilience.restrictedCrewImplementers,
+      ];
     },
     // A client-served account announces arrivals only from a successful
     // read; a Pi account's catalog is always Pi's own answer.

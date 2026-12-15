@@ -6,6 +6,7 @@ import { isCustomApiProvider } from "@shared/customApi";
 import { computerPresenceOf } from "@shared/devices";
 import { settingFrom } from "@shared/envSettings";
 import { isFeedbackRequest } from "@shared/feedback";
+import { normalizeFirstmateResilience } from "@shared/firstmateResilience";
 import { forgeOf } from "@shared/forge";
 import {
   type CoreInvokeChannel,
@@ -1194,6 +1195,25 @@ export function createCoreDispatcher(options: CoreDispatcherOptions): CoreDispat
       services.firstRun.reconcile();
       emit("inf:models:changed", { ok: true });
       return services.settings.getFirstmateModel();
+    },
+
+    "inf:settings:firstmate-resilience:get": () => services.settings.getFirstmateResilience(),
+
+    "inf:settings:firstmate-resilience:set": async (raw) => {
+      const next = normalizeFirstmateResilience(raw);
+      for (const ref of [...next.fallbacks, ...next.restrictedModels]) {
+        if (!isCustomApiProvider(ref.provider) && !providerServesRole(ref.provider, "firstmate")) {
+          const name = services.flagship.providerNameOf(ref.provider);
+          throw new Error(`${name} cannot run your first mate.`);
+        }
+      }
+      services.settings.setFirstmateResilience(next);
+      services.firstmate.onResilienceSettingsChanged();
+      if (next.autoSameLevelFailover) {
+        services.supervisor.reconcileCutOffs();
+      }
+      emit("inf:models:changed", { ok: true });
+      return services.settings.getFirstmateResilience();
     },
 
     "inf:settings:local-orchestrator:get": () => services.localOrchestrator.view(),

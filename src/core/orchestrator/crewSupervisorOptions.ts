@@ -990,6 +990,12 @@ export type CrewSupervisorOptions = {
   crewSpeed?: (model: { provider: string; id: string }) => import("@shared/crewSpeed").CrewSpeed;
   /** A model by the name Settings → Models gives it (`ModelSlots.nameOf`); its id when absent. */
   modelName?: (model: { provider: string; id: string }) => string;
+  /** Optional resilience and restricted-routing settings for automatic crew failover. */
+  resilience?: () => import("@shared/firstmateResilience").FirstmateResilienceSettings;
+  /** Slots an offering sits in, used for tier-aware restricted failover. */
+  slotsOf?: (model: { provider: string; id: string }) => import("@shared/modelSlots").Slot[];
+  /** Currently available model pool, used when choosing restricted crew fallback targets. */
+  availableModels?: () => { provider: string; id: string }[];
   /** One card's thread, whole, after any message lands on it (phase 1). */
   broadcastThread?: (thread: CardThread) => void;
 };

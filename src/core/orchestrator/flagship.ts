@@ -188,7 +188,13 @@ export class Flagship {
     // A generated connection is never derived or cleared by availability.
     // Its model/account choice is an explicit user placement, even while paused.
     if (isCustomApiProvider(modelProvider)) {
-      return persisted && this.providerOf(persisted) === modelProvider ? persisted : undefined;
+      if (persisted && this.providerOf(persisted) === modelProvider) return persisted;
+      const explicit = this.accountForExplicitFirstmateModel(modelProvider);
+      if (explicit) {
+        this.options.settings.setFirstmateAccount(explicit);
+        return explicit;
+      }
+      return undefined;
     }
     const derived = this.deriveForProvider(modelProvider);
     if (derived) {
@@ -249,6 +255,104 @@ export class Flagship {
       )
       .sort((a, b) => b.headroom - a.headroom);
     return (measured[0]?.account ?? candidates[0])?.id;
+  }
+
+  /**
+   * Resolve the best eligible account for an explicitly configured First Mate
+   * model (primary, backup fallback, or restricted-task seat). Standard
+   * providers prefer accounts on All projects; custom API providers accept any
+   * enabled eligible account even when scoped to specific projects so custom
+   * fallback/restricted chains can attach cleanly.
+   */
+  accountForExplicitFirstmateModel(providerId: string): string | undefined {
+    if (isCustomApiProvider(providerId)) {
+      return this.options.vault
+        .list(providerId)
+        .find((account) => account.enabled && this.isEligible(account.id))?.id;
+    }
+    return (
+      this.deriveForProvider(providerId) ??
+      this.options.vault.list(providerId).find((account) => this.isEligible(account.id))?.id
+    );
+  }
+
+  /**
+   * Like `pause(accountId)`, but evaluates any per-model hold against `model`
+   * rather than the currently saved primary First Mate model.
+   */
+  pauseForModel(
+    accountId: string,
+    model: { provider: string; id: string },
+  ): SeatPause | undefined {
+    const vault = this.options.vault;
+    const account = vault.get(accountId);
+    if (!account?.enabled) return { class: "unavailable" };
+    if (
+      isOneActiveProvider(account.providerId) &&
+      vault.pinnedAccount?.(account.providerId) !== accountId
+    ) {
+      return { class: "unavailable" };
+    }
+    if (vault.cutOff(accountId)?.class === "refused") return { class: "refused" };
+    if (vault.connectedSync(accountId) === false) return { class: "signed_out" };
+    const withheld = vault.withheldReason(accountId);
+    if (withheld === CUT_OFF_REFUSED) return { class: "refused" };
+    if (withheld === CUT_OFF_SIGNED_OUT) return { class: "signed_out" };
+    if (isClientIssueReason(withheld)) return { class: "client" };
+    if (!this.isEligible(accountId)) return { class: "unavailable" };
+    const cutOff = vault.cutOff(accountId);
+    if (cutOff?.class === "no_headroom") {
+      return {
+        class: "no_headroom",
+        ...(cutOff.resetsAt !== undefined ? { resetsAt: cutOff.resetsAt } : {}),
+      };
+    }
+    const held =
+      model.provider === account.providerId
+        ? vault.modelHolds?.held(accountId, model.id)
+        : undefined;
+    if (held) return { class: "no_headroom", resetsAt: held.resetsAt, model: model.id };
+    if (vault.goesByAnswers?.(accountId)) return undefined;
+    const effective = effectiveFromProvider(this.snapshotRow(accountId), Date.now());
+    return allowanceSpent(effective) ? { class: "no_headroom" } : undefined;
+  }
+
+  /**
+   * Verify whether an explicitly named First Mate model can serve right now,
+   * returning the best serveable account (or `{ accountId: undefined }` for a
+   * base-runtime Pi provider with no vault accounts).
+   */
+  canServeExplicitModel(model: {
+    provider: string;
+    id: string;
+  }): { accountId: string | undefined } | undefined {
+    if (!isCustomApiProvider(model.provider) && !providerServesRole(model.provider, "firstmate")) {
+      return undefined;
+    }
+    if (isCustomApiProvider(model.provider)) {
+      const accountId = this.accountForExplicitFirstmateModel(model.provider);
+      if (!accountId) return undefined;
+      return this.pauseForModel(accountId, model) ? undefined : { accountId };
+    }
+    const accounts = this.options.vault.list(model.provider);
+    if (accounts.length === 0) {
+      return backendForProvider(model.provider) === "pi" ? { accountId: undefined } : undefined;
+    }
+    const eligible = accounts.filter(
+      (account) => this.isEligible(account.id) && !this.pauseForModel(account.id, model),
+    );
+    if (eligible.length === 0) return undefined;
+    const preferred = eligible.filter((account) => this.onAllProjects(account.id));
+    const pool = preferred.length > 0 ? preferred : eligible;
+    const measured = pool
+      .map((account) => ({ account, headroom: this.headroom(account.id) }))
+      .filter(
+        (entry): entry is { account: (typeof pool)[number]; headroom: number } =>
+          typeof entry.headroom === "number",
+      )
+      .sort((a, b) => b.headroom - a.headroom);
+    const chosen = measured[0]?.account ?? pool[0];
+    return chosen ? { accountId: chosen.id } : undefined;
   }
 
   /**

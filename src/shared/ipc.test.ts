@@ -789,6 +789,8 @@ describe("ipc contract", () => {
       "inf:settings:firstmate-account:set",
       "inf:settings:firstmate-model:get",
       "inf:settings:firstmate-model:set",
+      "inf:settings:firstmate-resilience:get",
+      "inf:settings:firstmate-resilience:set",
       "inf:settings:hooks:change",
       "inf:settings:hooks:file",
       "inf:settings:hooks:get",

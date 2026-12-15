@@ -27,6 +27,28 @@ export class TaskPlacement {
   constructor(private readonly writer: TaskWriter) {}
 
   /**
+   * Update host-owned restricted-task state on a task's shape without
+   * overwriting captain-owned fields.
+   */
+  setRestrictedState(
+    id: string,
+    patch: { restricted?: boolean; restricted_retries?: number },
+  ): void {
+    const at = this.writer.now();
+    this.writer.write(() => {
+      const record = this.writer.mustGet(id);
+      let shape = record.shape;
+      if (Object.hasOwn(patch, "restricted")) {
+        shape = withShapeKey(shape, "restricted", patch.restricted);
+      }
+      if (Object.hasOwn(patch, "restricted_retries")) {
+        shape = withShapeKey(shape, "restricted_retries", patch.restricted_retries);
+      }
+      this.writer.patch(id, { shape, updatedAt: at });
+    })();
+  }
+
+  /**
    * A task's conversation changed between its builder and a repair
    * (INF-10951 part 2, `repairLane.ts`): the record names the model and
    * account the conversation about to open runs on, and its resume pointer

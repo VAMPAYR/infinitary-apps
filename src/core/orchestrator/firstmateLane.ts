@@ -1,3 +1,4 @@
+import { looksLikeSafetyRefusal } from "@shared/firstmateResilience";
 import { frameServedInput, type ServedSegmentInput } from "@shared/servedFrame";
 import { withSeatWords } from "../axi/appToolWords";
 import type { CaptainInputPlace } from "../devices/captainPlaces";
@@ -17,10 +18,58 @@ import {
   FIRSTMATE_OPERATIONAL_THINKING_LEVEL,
   type FirstmateThinkingLevel,
 } from "./seat";
+import type { TaskService } from "../tasks/taskService";
 import type { TakeBacks } from "./takeBack";
 import { turnOriginOf } from "./turnOrigins";
 import { type HeldRead, heldReadOf } from "./turnSources";
 import { aboutCardIdFromRef, drainWakes, leadingFirst } from "./wakes";
+
+/**
+ * Whether a pending First Mate inbox batch involves a restricted/safety-blocked
+ * task or refusal wake and should therefore run on the optional restricted-task
+ * First Mate chain (`restrictedModels`).
+ */
+export function batchRequiresRestrictedFirstmate(
+  rows: readonly InboxRow[],
+  tasks: Pick<TaskService, "get" | "capture">,
+): boolean {
+  for (const row of rows) {
+    const taskIds: string[] = [];
+    if (row.ref && !row.ref.startsWith("card:") && !row.ref.startsWith("captain-turn")) {
+      taskIds.push(row.ref);
+    }
+    const facts = row.facts as Record<string, unknown> | undefined;
+    if (facts) {
+      const nestedTask = facts.task as { id?: unknown } | undefined;
+      if (typeof nestedTask?.id === "string") taskIds.push(nestedTask.id);
+      if (typeof facts.taskId === "string") taskIds.push(facts.taskId);
+      if (facts.kind === "captain-turn" && typeof facts.askId === "string") {
+        const hintTaskId = tasks.capture.getAsk(facts.askId)?.hintTaskId;
+        if (hintTaskId) taskIds.push(hintTaskId);
+      }
+      if (facts.kind === "model-unasked" && (facts.cause === "fallback" || Boolean(facts.category))) {
+        return true;
+      }
+      if (
+        facts.kind === "turn-failed" ||
+        facts.kind === "provider-stuck" ||
+        facts.kind === "report"
+      ) {
+        const textFields = [facts.error, facts.reason, facts.summary, facts.text, facts.detail];
+        if (textFields.some((v) => typeof v === "string" && looksLikeSafetyRefusal(v))) {
+          return true;
+        }
+      }
+    }
+    if (typeof row.text === "string" && looksLikeSafetyRefusal(row.text)) {
+      return true;
+    }
+    for (const id of taskIds) {
+      if (tasks.get(id)?.shape?.restricted === true) return true;
+    }
+  }
+  return false;
+}
 
 /**
  * One served turn in the frame (R2): the context block, then each inbox
@@ -164,6 +213,15 @@ export class FirstmateLane {
     const sourceFacts = this.host.options.selfSourceFactsAsync
       ? await this.host.sourceFacts()
       : undefined;
+    if (this.host.disposed() || this.host.running()) return;
+    // Switch onto the optional restricted-task First Mate chain when this batch
+    // carries a restricted task or safety-refusal wake, and return to the
+    // standard seat on normal batches.
+    if (batchRequiresRestrictedFirstmate(rows, this.host.options.tasks)) {
+      await this.host.seat.ensureRestrictedSeat();
+    } else if (this.host.seat.isOnRestrictedTemporarySeat()) {
+      await this.host.seat.restoreFromRestrictedIfNormal();
+    }
     if (this.host.disposed() || this.host.running()) return;
     // A quit that lands while the drain waits ends it before it reads the
     // lane again: the rows stay undelivered for the next boot.

@@ -1,6 +1,11 @@
 import type { AccountView } from "@shared/accounts";
 import { readerSheetAccount } from "@shared/allowanceReader";
+import {
+  DEFAULT_FIRSTMATE_RESILIENCE,
+  type FirstmateResilienceSettings,
+} from "@shared/firstmateResilience";
 import * as m from "@shared/i18n/messages.generated";
+import { offeringKey, type SlotModelView } from "@shared/modelSlots";
 import type { AuthNotice, AuthPromptView, ProviderView } from "@shared/providers";
 import { catalogEntry, isOneActiveProvider } from "@shared/providers";
 import type {
@@ -33,6 +38,7 @@ import { HOME_GROUP } from "./accountArrival";
 import { clockOf, rowView } from "./accountRows";
 import { CostLimitRow } from "./CostLimitRow";
 import { ComputerAccountGroups } from "./DeviceSignIns";
+import { FirstmateResilienceSection } from "./FirstmateResilienceSection";
 import { FIRSTMATE_SELECT_STYLE, FirstmateModelRow, SettingRow } from "./GeneralTab";
 import { ImageGenerationSection } from "./ImageGenerationSection";
 import { ModelsSection } from "./ModelsSection";
@@ -257,9 +263,15 @@ export function SubscriptionsTab() {
     void refreshPersonal();
   }, [personalOff, refreshPersonal]);
   const routingSave = useSettingSave(() => window.infinitary.settings.getRouting());
+  const resilienceSave = useSettingSave(async () =>
+    window.infinitary.settings.getFirstmateResilience
+      ? await window.infinitary.settings.getFirstmateResilience()
+      : DEFAULT_FIRSTMATE_RESILIENCE,
+  );
   const slots = slotSave.value;
   const decisions = decisionSave.value;
   const routing = routingSave.value;
+  const resilience = resilienceSave.value;
   // Firstmate's own seat: its account (beside the row menu's crew ✱) and the
   // model whose provider that account must belong to.
   const accountSave = useSettingSave(() => window.infinitary.settings.getFirstmateAccount());
@@ -310,7 +322,14 @@ export function SubscriptionsTab() {
     // turn to `key rejected` from a background classification, and the row
     // is the only place that state is shown.
     void decisionSave.refresh();
-  }, [accountsSave.refresh, accountSave.refresh, slotSave.refresh, decisionSave.refresh]);
+    void resilienceSave.refresh();
+  }, [
+    accountsSave.refresh,
+    accountSave.refresh,
+    slotSave.refresh,
+    decisionSave.refresh,
+    resilienceSave.refresh,
+  ]);
 
   useEffect(() => {
     refresh();
@@ -355,6 +374,22 @@ export function SubscriptionsTab() {
 
   const saveRouting = (next: RoutingSettings) => {
     void routingSave.save(() => window.infinitary.settings.setRouting(next));
+  };
+
+  const saveResilience = (next: FirstmateResilienceSettings) => {
+    void resilienceSave.save(() => window.infinitary.settings.setFirstmateResilience(next));
+  };
+
+  const isRestrictedOnly = (model: SlotModelView): boolean =>
+    resilience?.restrictedOnlyOfferings.includes(offeringKey(model)) ?? false;
+
+  const toggleRestrictedOnly = (model: SlotModelView) => {
+    const base = resilience ?? DEFAULT_FIRSTMATE_RESILIENCE;
+    const key = offeringKey(model);
+    const nextKeys = base.restrictedOnlyOfferings.includes(key)
+      ? base.restrictedOnlyOfferings.filter((entry) => entry !== key)
+      : [...base.restrictedOnlyOfferings, key];
+    saveResilience({ ...base, restrictedOnlyOfferings: nextKeys });
   };
 
   const clearAuthFlow = useCallback((providerId: string) => {
@@ -794,24 +829,33 @@ export function SubscriptionsTab() {
         <CustomApiAccountsSection />
         <IntelligenceBoard
           firstmateModel={
-            <FirstmateModelRow
-              {...(seatProvider && firstmateChoices.length > 0
-                ? {
-                    account: {
-                      providerName: providerName(seatProvider),
-                      error: accountSave.error,
-                      select: (
-                        <FirstmateAccountSelect
-                          choices={firstmateChoices}
-                          chosen={flagshipAccountId}
-                          saving={accountSave.saving}
-                          onChoose={chooseFirstmateAccount}
-                        />
-                      ),
-                    },
-                  }
-                : {})}
-            />
+            <div style={{ display: "flex", flexDirection: "column", gap: ROW_GAP }}>
+              <FirstmateModelRow
+                {...(seatProvider && firstmateChoices.length > 0
+                  ? {
+                      account: {
+                        providerName: providerName(seatProvider),
+                        error: accountSave.error,
+                        select: (
+                          <FirstmateAccountSelect
+                            choices={firstmateChoices}
+                            chosen={flagshipAccountId}
+                            saving={accountSave.saving}
+                            onChoose={chooseFirstmateAccount}
+                          />
+                        ),
+                      },
+                    }
+                  : {})}
+              />
+              <FirstmateResilienceSection
+                resilience={resilience}
+                slots={slots}
+                saving={resilienceSave.saving}
+                error={resilienceSave.error}
+                onSave={saveResilience}
+              />
+            </div>
           }
           models={
             // Whenever any model can be placed, a custom API's alone included.
@@ -819,7 +863,12 @@ export function SubscriptionsTab() {
             (snapshot && snapshot.providers.length > 0) ||
             (slots && slots.models.length + slots.byName.length > 0) ? (
               <ModelsSection
-                saving={slotSave.saving || decisionSave.saving || routingSave.saving}
+                saving={
+                  slotSave.saving ||
+                  decisionSave.saving ||
+                  routingSave.saving ||
+                  resilienceSave.saving
+                }
                 slots={slots}
                 routing={routing}
                 decisions={decisions}
@@ -829,6 +878,8 @@ export function SubscriptionsTab() {
                 onFocused={() => setModelsFocus(null)}
                 onSaveRouting={saveRouting}
                 routingError={routingSave.error}
+                isRestrictedOnly={isRestrictedOnly}
+                onToggleRestrictedOnly={toggleRestrictedOnly}
                 onSetSlotMembership={(key, slot, on) =>
                   slotSave.save(() => window.infinitary.models.setSlotMembership(key, slot, on))
                 }

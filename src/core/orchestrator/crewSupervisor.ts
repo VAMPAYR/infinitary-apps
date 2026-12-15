@@ -953,6 +953,7 @@ export class CrewSupervisor {
     this.hostOps.resumePendingStarts();
     this.placement.reconcileStartChecks();
     this.ladder.checkCutOffs();
+    this.turns.reconcileNoHeadroomTasks();
   }
 
   /**

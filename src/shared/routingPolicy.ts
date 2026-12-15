@@ -507,6 +507,17 @@ export const workShapeSchema = z.object({
       z.object({ folder: z.literal(true) }),
     ])
     .optional(),
+  /**
+   * Marked by host resilience failover when a task is safety-blocked or
+   * restricted, or inherited from a restricted parent/basis task so
+   * restricted-only models are selected automatically.
+   */
+  restricted: z.boolean().optional(),
+  /**
+   * Fresh-chat retry count spent on a stuck restricted implementer before
+   * automatic escalation to a higher-tier restricted planner.
+   */
+  restricted_retries: z.number().int().nonnegative().optional(),
 });
 export type WorkShape = z.infer<typeof workShapeSchema>;
 export type InPlaceWork = NonNullable<WorkShape["in_place"]>;
@@ -596,6 +607,8 @@ export const HOST_KEPT_SHAPE_FIELDS = [
   "program_part",
   "built_on",
   "review_model",
+  "restricted",
+  "restricted_retries",
 ] as const satisfies readonly (keyof WorkShape)[];
 
 /** Derived at every read and never stored. */

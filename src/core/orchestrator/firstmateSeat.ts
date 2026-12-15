@@ -7,7 +7,7 @@ import * as m from "@shared/i18n/messages.generated";
 import { FIRSTMATE_SESSION_ID } from "@shared/observe";
 import { isRunawayProviderError } from "@shared/plainProblem";
 import { backendForProvider, catalogEntry } from "@shared/providers";
-import { clockTime, type QuotaSnapshotView } from "@shared/quota";
+import { clockTime, type PiModelRefView, type QuotaSnapshotView } from "@shared/quota";
 import { type SeatToolHeard, seatServing } from "../axi/seatCommands";
 import type { ServedSequences } from "../personal/sequencesSkill";
 import { createPiSessionFactory } from "../pi/sessionFactory";
@@ -35,6 +35,7 @@ import {
 import type { buildFirstmateTools } from "./firstmateTools";
 import {
   creditsOfferSentence,
+  FIRSTMATE_FAILURE_CARD_ID,
   FIRSTMATE_MOVE_BACK_CARD_ID,
   FIRSTMATE_NO_PROVIDER_SIGN_IN_WORDS,
   FIRSTMATE_PICTURES_CARD_ID,
@@ -53,6 +54,7 @@ import {
   type SeatBackend,
   type SeatBinding,
   type SeatPause,
+  type SeatPauseClass,
   seatMovedLine,
   seatPausedLine,
   seatSessionSpec,
@@ -177,6 +179,18 @@ export class FirstmateSeat {
   private pendingMove:
     | { from: WakeSeat; fromIdentity: string | undefined; reason?: SeatMoveReason }
     | undefined;
+  /** Models that failed or refused during the current failover cascade (circuit breaker). */
+  private readonly failedInOutage = new Set<string>();
+  /** Guard preventing nested auto-fallback recursion while walking a fallback chain. */
+  private inAutoSwitch = false;
+  /** The normal seat to return to once a temporary restricted-task First Mate turn finishes. */
+  private restrictedRestoreSeat:
+    | { model: PiModelRefView; accountId: string | null }
+    | undefined;
+  /** Restricted First Mate models that already failed or refused for the active restricted batch. */
+  private readonly restrictedFailedForBatch = new Set<string>();
+  /** True while a safety-refused prompt is waiting to run on the escalated restricted seat. */
+  private restrictedEscalatedPending = false;
 
   constructor(
     private readonly options: FirstmateAgentOptions,
@@ -228,8 +242,75 @@ export class FirstmateSeat {
    * restart does, and nothing a stale open session holds can fail it again.
    */
   reopenForRetry(): void {
+    this.failedInOutage.clear();
+    this.restrictedFailedForBatch.clear();
+    this.restrictedEscalatedPending = false;
     if (this.host.running() || this.session?.isStreaming()) return;
     this.detach();
+  }
+
+  /** Clear transient failover circuit-breaker state after a clean turn. */
+  noteCleanTurn(): void {
+    this.failedInOutage.clear();
+    this.restrictedFailedForBatch.clear();
+    this.restrictedEscalatedPending = false;
+    this.runawayStreak = 0;
+    this.runawayRefused = false;
+  }
+
+  /** Whether any optional normal backup First Mate models are configured. */
+  hasFallbacks(): boolean {
+    return (
+      !this.localSeat && this.options.settings.getFirstmateResilience().fallbacks.length > 0
+    );
+  }
+
+  /** Whether a temporary restricted-task First Mate seat is currently active. */
+  isOnRestrictedTemporarySeat(): boolean {
+    return this.restrictedRestoreSeat !== undefined;
+  }
+
+  private activeModel(): PiModelRefView | undefined {
+    return (
+      this.options.settings.getFirstmateModel() ??
+      (this.boundSeat ? { provider: this.boundSeat.provider, id: this.boundSeat.model } : undefined) ??
+      this.session?.modelRef() ??
+      undefined
+    );
+  }
+
+  /**
+   * Whether at least one untried, serveable restricted-task First Mate model
+   * can take over if the current First Mate refuses a turn.
+   */
+  canEscalateRestricted(): boolean {
+    if (this.localSeat || this.disposed) return false;
+    const restricted = this.options.settings.getFirstmateResilience().restrictedModels;
+    if (restricted.length === 0) return false;
+    const current = this.activeModel();
+    const currentKey = current ? `${current.provider}/${current.id}` : undefined;
+    const flagship = this.options.flagship;
+    return restricted.some((candidate) => {
+      const key = `${candidate.provider}/${candidate.id}`;
+      if (key === currentKey || this.restrictedFailedForBatch.has(key)) return false;
+      if (!this.isCandidateAvailable(candidate)) return false;
+      return !flagship || flagship.canServeExplicitModel(candidate) !== undefined;
+    });
+  }
+
+  /** Re-evaluate failover/recovery state after resilience settings change. */
+  onResilienceSettingsChanged(): void {
+    this.failedInOutage.clear();
+    this.restrictedFailedForBatch.clear();
+    this.restrictedEscalatedPending = false;
+    this.checkSeat();
+    void this.host.drain();
+  }
+
+  private isCandidateAvailable(model: PiModelRefView): boolean {
+    return this.options
+      .availableModels()
+      .some((entry) => entry.provider === model.provider && entry.id === model.id);
   }
 
   /**
@@ -326,11 +407,14 @@ export class FirstmateSeat {
     const accountId = this.attaching;
     const pause =
       accountId && !this.boundLocal ? this.options.flagship?.pause(accountId) : undefined;
+    if (this.inAutoSwitch) return undefined;
     if (accountId && pause) {
       const moved = await this.climbLadder(accountId, pause);
       this.pausedAtAttach = !moved;
       return moved;
     }
+    const fallback = await this.tryAutoFallback(accountId, "unavailable");
+    if (fallback) return fallback;
     this.raiseSessionFailureCard(failure);
     return undefined;
   }
@@ -655,7 +739,13 @@ export class FirstmateSeat {
    */
   async applyModelSetting(model: { provider: string; id: string } | null): Promise<void> {
     const flagship = this.options.flagship;
-    const accountId = model ? flagship?.deriveForProvider(model.provider) : undefined;
+    const accountId = model
+      ? (flagship?.accountForExplicitFirstmateModel(model.provider) ??
+        flagship?.deriveForProvider(model.provider))
+      : undefined;
+    this.failedInOutage.clear();
+    this.restrictedRestoreSeat = undefined;
+    this.restrictedFailedForBatch.clear();
     const seat = this.boundSeat;
     // A pick that takes the seat to another account or backend is a move:
     // the ledger says why, and the attachment that carries it out tells its
@@ -708,7 +798,11 @@ export class FirstmateSeat {
    * waits in the durable inbox.
    */
   async admitTurn(initial: ModelSession): Promise<ModelSession | undefined> {
-    if (this.runawayRefused) return undefined;
+    if (this.runawayRefused) {
+      const moved = await this.tryAutoFallback(this.boundAccountId, "unavailable");
+      if (moved) return moved;
+      return undefined;
+    }
     let session = initial;
     // The dev-only local seat (roadmap 1.7) changed while a turn ran: this
     // idle boundary is where the rolling session moves onto it, or off it.
@@ -810,11 +904,234 @@ export class FirstmateSeat {
       this.options.inbox.endOutage(FIRSTMATE_RECIPIENT);
       return this.rebind(sibling.id, seatSiblingLine(sibling.label, why));
     }
+    // Walk any optional configured First Mate backup chain before pausing the seat.
+    const moved = await this.tryAutoFallback(accountId, pause.class);
+    if (moved) return moved;
     // No sibling has room: a saved reset may end the pause, when the account's
     // switch is on and it beats waiting; a higher reading then resumes the seat.
     if (pause.class === "no_headroom") this.options.savedResetsSpent?.(accountId);
     this.pauseSeat(accountId, pause);
     return undefined;
+  }
+
+  /**
+   * Walk the configured unlimited ordered backup First Mate chain (`fallbacks`)
+   * whenever the current seat cannot serve, preserving the original primary
+   * model/account in `firstmateMovedFrom` for automatic recovery.
+   */
+  async tryAutoFallback(
+    fromAccountId: string | undefined,
+    reason: SeatPauseClass,
+    fromModelOverride?: PiModelRefView,
+  ): Promise<ModelSession | undefined> {
+    if (this.localSeat || this.disposed || this.inAutoSwitch) return undefined;
+    if (this.host.running() || this.session?.isStreaming()) return undefined;
+    const resilience = this.options.settings.getFirstmateResilience();
+    if (resilience.fallbacks.length === 0) return undefined;
+    const flagship = this.options.flagship;
+    const prevModel = this.options.settings.getFirstmateModel();
+    const prevAccountId = this.options.settings.getFirstmateAccount();
+    const prevMovedFrom = this.options.settings.getFirstmateMovedFrom();
+    const currentModel = fromModelOverride ?? this.activeModel();
+    const currentKey = currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined;
+    if (currentKey) this.failedInOutage.add(currentKey);
+    const fromProvider =
+      (fromAccountId ? flagship?.providerOf(fromAccountId) : undefined) ?? currentModel?.provider;
+    const priorSeat = this.boundSeat;
+    this.inAutoSwitch = true;
+    try {
+      for (const candidate of resilience.fallbacks) {
+        const key = `${candidate.provider}/${candidate.id}`;
+        if (key === currentKey || this.failedInOutage.has(key)) continue;
+        if (!this.isCandidateAvailable(candidate)) continue;
+        const served = flagship ? flagship.canServeExplicitModel(candidate) : { accountId: undefined };
+        if (!served) continue;
+        const targetAccountId = served.accountId ?? null;
+        if (!prevMovedFrom && !this.restrictedRestoreSeat && fromAccountId && fromProvider) {
+          this.options.settings.setFirstmateMovedFrom({
+            providerId: fromProvider,
+            accountId: fromAccountId,
+            class: reason,
+            ...(currentModel ? { model: currentModel } : {}),
+            autoMoved: true,
+          });
+        }
+        flagship?.record("moved", targetAccountId, [
+          `automatic failover from ${currentModel ? `${currentModel.provider}/${currentModel.id}` : (fromProvider ?? "previous seat")}: ${reason}`,
+          `picked ${candidate.provider}/${candidate.id} from First Mate backup chain`,
+        ]);
+        if (priorSeat) {
+          this.pendingMove = {
+            from: {
+              provider: this.providerNameOf(priorSeat.provider),
+              model: priorSeat.model,
+            },
+            fromIdentity: priorSeat.identity,
+            reason,
+          };
+        }
+        this.paused = undefined;
+        this.runawayRefused = false;
+        this.runawayStreak = 0;
+        this.options.supervisor.cards.hostCards.withdrawFirstmatePauseCards("moved");
+        this.options.supervisor.cards.hostCards.withdrawHostCard(FIRSTMATE_FAILURE_CARD_ID, "moved");
+        this.options.supervisor.cards.hostCards.clearAuthDecisionCard(FIRSTMATE_SIGN_IN_CARD_ID);
+        this.withdrawPicturesCard("moved");
+        this.options.settings.setFirstmateBinding(candidate, targetAccountId);
+        this.options.inbox.movedProvider(FIRSTMATE_RECIPIENT);
+        this.detach();
+        const session = await this.ensureSession();
+        if (session) {
+          if (!priorSeat) {
+            this.options.broadcastEvent({
+              type: "firstmate_note",
+              text: `Your first mate automatically switched to ${this.providerNameOf(candidate.provider)} (${candidate.id}) after ${reason}.`,
+            });
+          }
+          return session;
+        }
+        this.failedInOutage.add(key);
+        this.pendingMove = undefined;
+      }
+      // Every configured backup failed: restore previous binding so pause/error surfaces cleanly.
+      this.options.settings.setFirstmateBinding(prevModel, prevAccountId);
+      this.options.settings.setFirstmateMovedFrom(prevMovedFrom);
+      return undefined;
+    } finally {
+      this.inAutoSwitch = false;
+    }
+  }
+
+  /**
+   * Switch First Mate temporarily onto the first serveable model in the
+   * configured unlimited `restrictedModels` chain for a restricted/blocked task
+   * or after a First Mate safety refusal, remembering the normal seat to restore.
+   */
+  async ensureRestrictedSeat(excludeCurrent = false): Promise<ModelSession | undefined> {
+    if (this.localSeat || this.disposed || this.inAutoSwitch) return undefined;
+    if (this.host.running() || this.session?.isStreaming()) return undefined;
+    const restricted = this.options.settings.getFirstmateResilience().restrictedModels;
+    if (restricted.length === 0) return undefined;
+    const flagship = this.options.flagship;
+    const prevModel = this.options.settings.getFirstmateModel();
+    const prevAccountId = this.options.settings.getFirstmateAccount();
+    const current = this.activeModel();
+    const currentKey = current ? `${current.provider}/${current.id}` : undefined;
+    if (
+      !excludeCurrent &&
+      current &&
+      restricted.some((entry) => `${entry.provider}/${entry.id}` === currentKey) &&
+      (!flagship || flagship.canServeExplicitModel(current) !== undefined)
+    ) {
+      return this.session ?? (await this.ensureSession());
+    }
+    if (excludeCurrent && currentKey) {
+      this.restrictedFailedForBatch.add(currentKey);
+    }
+    const hadRestoreSeat = this.restrictedRestoreSeat !== undefined;
+    if (!hadRestoreSeat && current) {
+      this.restrictedRestoreSeat = {
+        model: current,
+        accountId: this.boundAccountId ?? prevAccountId,
+      };
+    }
+    const priorSeat = this.boundSeat;
+    this.inAutoSwitch = true;
+    try {
+      for (const candidate of restricted) {
+        const key = `${candidate.provider}/${candidate.id}`;
+        if (this.restrictedFailedForBatch.has(key)) continue;
+        if (excludeCurrent && key === currentKey) continue;
+        if (!this.isCandidateAvailable(candidate)) continue;
+        const served = flagship ? flagship.canServeExplicitModel(candidate) : { accountId: undefined };
+        if (!served) continue;
+        const targetAccountId = served.accountId ?? null;
+        flagship?.record("moved", targetAccountId, [
+          "restricted task routed to restricted-task First Mate chain",
+          `picked ${candidate.provider}/${candidate.id}`,
+        ]);
+        if (priorSeat) {
+          this.pendingMove = {
+            from: {
+              provider: this.providerNameOf(priorSeat.provider),
+              model: priorSeat.model,
+            },
+            fromIdentity: priorSeat.identity,
+            reason: "refused",
+          };
+        }
+        this.paused = undefined;
+        this.options.supervisor.cards.hostCards.withdrawFirstmatePauseCards("moved");
+        this.options.supervisor.cards.hostCards.withdrawHostCard(FIRSTMATE_FAILURE_CARD_ID, "moved");
+        this.options.settings.setFirstmateBinding(candidate, targetAccountId);
+        this.options.inbox.movedProvider(FIRSTMATE_RECIPIENT);
+        this.detach();
+        const session = await this.ensureSession();
+        if (session) {
+          if (excludeCurrent) this.restrictedEscalatedPending = true;
+          this.options.broadcastEvent({
+            type: "firstmate_note",
+            text: `Your first mate switched to restricted-task seat ${this.providerNameOf(candidate.provider)} (${candidate.id}).`,
+          });
+          return session;
+        }
+        this.restrictedFailedForBatch.add(key);
+        this.pendingMove = undefined;
+      }
+      this.options.settings.setFirstmateBinding(prevModel, prevAccountId);
+      if (!hadRestoreSeat) this.restrictedRestoreSeat = undefined;
+      return undefined;
+    } finally {
+      this.inAutoSwitch = false;
+    }
+  }
+
+  /**
+   * Restore First Mate to its standard seat once a non-restricted turn arrives,
+   * falling back automatically if the standard seat lost headroom meanwhile.
+   */
+  async restoreFromRestrictedIfNormal(): Promise<void> {
+    if (
+      !this.restrictedRestoreSeat ||
+      this.restrictedEscalatedPending ||
+      this.localSeat ||
+      this.disposed ||
+      this.inAutoSwitch
+    ) {
+      return;
+    }
+    if (this.host.running() || this.session?.isStreaming()) return;
+    const restore = this.restrictedRestoreSeat;
+    this.restrictedRestoreSeat = undefined;
+    this.restrictedFailedForBatch.clear();
+    const flagship = this.options.flagship;
+    const priorSeat = this.boundSeat;
+    const served = flagship
+      ? flagship.canServeExplicitModel(restore.model)
+      : this.isCandidateAvailable(restore.model)
+        ? { accountId: restore.accountId ?? undefined }
+        : undefined;
+    if (served) {
+      if (priorSeat) {
+        this.pendingMove = {
+          from: {
+            provider: this.providerNameOf(priorSeat.provider),
+            model: priorSeat.model,
+          },
+          fromIdentity: priorSeat.identity,
+        };
+      }
+      this.options.settings.setFirstmateBinding(restore.model, served.accountId ?? restore.accountId);
+      this.detach();
+      this.options.broadcastEvent({
+        type: "firstmate_note",
+        text: `Your first mate returned to ${this.providerNameOf(restore.model.provider)} (${restore.model.id}) for standard work.`,
+      });
+      return;
+    }
+    this.options.settings.setFirstmateBinding(restore.model, restore.accountId);
+    this.detach();
+    await this.tryAutoFallback(restore.accountId ?? undefined, "no_headroom", restore.model);
   }
 
   /**
@@ -1067,6 +1384,55 @@ export class FirstmateSeat {
       return;
     }
     const back = !flagship.pause(movedFrom.accountId);
+    const resilience = this.options.settings.getFirstmateResilience();
+    if (
+      back &&
+      movedFrom.autoMoved === true &&
+      resilience.autoReturnToPrimary &&
+      !this.restrictedRestoreSeat &&
+      !this.host.running() &&
+      !this.session?.isStreaming() &&
+      !this.creating
+    ) {
+      const headroom = flagship.headroom(movedFrom.accountId);
+      const targetModel =
+        movedFrom.model && this.isCandidateAvailable(movedFrom.model)
+          ? movedFrom.model
+          : deriveModelForProvider(this.options, movedFrom.providerId);
+      const modelReady =
+        targetModel !== undefined && !flagship.modelHeld(movedFrom.accountId, targetModel.id);
+      if ((headroom === undefined || headroom >= 10) && targetModel && modelReady) {
+        const priorSeat = this.boundSeat;
+        if (priorSeat) {
+          this.pendingMove = {
+            from: {
+              provider: this.providerNameOf(priorSeat.provider),
+              model: priorSeat.model,
+            },
+            fromIdentity: priorSeat.identity,
+          };
+        }
+        this.failedInOutage.clear();
+        this.options.settings.setFirstmateMovedFrom(null);
+        this.options.supervisor.cards.hostCards.withdrawHostCard(
+          FIRSTMATE_MOVE_BACK_CARD_ID,
+          "auto-returned",
+        );
+        this.options.settings.setFirstmateBinding(targetModel, movedFrom.accountId);
+        this.options.inbox.movedProvider(FIRSTMATE_RECIPIENT);
+        this.detach();
+        flagship.record("moved", movedFrom.accountId, [
+          `primary account ${flagship.labelOf(movedFrom.accountId) ?? movedFrom.accountId} recovered`,
+          `automatically returned to ${targetModel.provider}/${targetModel.id}`,
+        ]);
+        this.options.broadcastEvent({
+          type: "firstmate_note",
+          text: `Your first mate automatically returned to primary seat ${this.providerNameOf(targetModel.provider)} (${targetModel.id}).`,
+        });
+        void this.host.drain();
+        return;
+      }
+    }
     if (back && !movedFrom.offered) {
       const label = flagship.labelOf(movedFrom.accountId) ?? movedFrom.accountId;
       const providerName = flagship.providerNameOf(movedFrom.providerId);

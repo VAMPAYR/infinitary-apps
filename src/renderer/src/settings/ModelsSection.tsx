@@ -10,7 +10,7 @@ import type { DecisionUseRequest } from "@shared/decisionUses";
 import * as m from "@shared/i18n/messages.generated";
 import { levelWord } from "@shared/levelWords";
 import { modelNames } from "@shared/modelDisplayName";
-import type { ModelSlotsView, ReasoningChoice, Slot } from "@shared/modelSlots";
+import type { ModelSlotsView, ReasoningChoice, Slot, SlotModelView } from "@shared/modelSlots";
 import { SLOTS } from "@shared/modelSlots";
 import type { RoutingSettings } from "@shared/quota";
 import { allowanceProviderOf, restoredPins, servedModelKey } from "@shared/quota";
@@ -82,6 +82,8 @@ export function ModelsSection({
   onSetDecisionKey,
   onRemoveDecisionKey,
   onSetDecisionUse,
+  isRestrictedOnly,
+  onToggleRestrictedOnly,
 }: {
   saving?: boolean;
   slots: ModelSlotsView | null;
@@ -110,6 +112,8 @@ export function ModelsSection({
   onRemoveDecisionKey: (id: DecisionModelId) => void;
   /** One use switched, after the consent dialog when it asks first. */
   onSetDecisionUse: (request: DecisionUseRequest) => void;
+  isRestrictedOnly?: (model: SlotModelView) => boolean;
+  onToggleRestrictedOnly?: (model: SlotModelView) => void;
 }) {
   const models = slots?.models ?? [];
   const byName = slots?.byName ?? [];
@@ -239,6 +243,8 @@ export function ModelsSection({
             alwaysUse={alwaysUse}
             isPinned={isPinned}
             onTogglePin={togglePin}
+            isRestrictedOnly={isRestrictedOnly}
+            onToggleRestrictedOnly={onToggleRestrictedOnly}
             onSetSlotMembership={onSetSlotMembership}
             onSetReasoning={onSetReasoning}
             onSetSpeed={onSetSpeed}

@@ -1,0 +1,237 @@
+/* Failover and restricted routing disclosure (Settings -> Intelligence).
+   Matches the Instruments surface hierarchy of subscriptions.css and models.css:
+   flat hairline-separated sections, pill chips with provider/model contrast,
+   logical properties for RTL parity, and quiet-text contrast on translucent windows. */
+
+.fm-resilience-body {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line-1);
+}
+
+.fm-resilience-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-block: 14px;
+  padding-inline: 18px;
+}
+
+.fm-resilience-section + .fm-resilience-section {
+  border-top: 1px solid var(--line-1);
+}
+
+.fm-resilience-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.fm-resilience-title {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--fg-1);
+}
+
+.fm-resilience-desc {
+  font-size: var(--text-xs);
+  color: var(--settings-quiet-fg, var(--fg-3));
+  line-height: 1.4;
+}
+
+.fm-resilience-chain {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fm-resilience-chip {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  border: 1px solid var(--line-1);
+  border-radius: var(--radius-pill);
+  background: var(--bg-2);
+  overflow: hidden;
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.fm-resilience-chip:hover {
+  border-color: var(--line-2);
+}
+
+.fm-resilience-chip-main {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  padding-block: 5px;
+  padding-inline: 11px 10px;
+}
+
+.fm-resilience-rank {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--settings-quiet-fg, var(--fg-3));
+  flex: none;
+}
+
+.fm-resilience-provider {
+  font-size: var(--text-xs);
+  color: var(--settings-quiet-fg, var(--fg-3));
+  flex: none;
+}
+
+.fm-resilience-model {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--fg-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.fm-resilience-actions {
+  display: inline-flex;
+  align-items: stretch;
+  flex: none;
+  border-inline-start: 1px solid var(--line-1);
+}
+
+.fm-resilience-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg-2);
+  cursor: pointer;
+  transition:
+    color var(--dur-fast) var(--ease-out),
+    background var(--dur-fast) var(--ease-out);
+}
+
+.fm-resilience-icon-btn + .fm-resilience-icon-btn {
+  border-inline-start: 1px solid var(--line-1);
+}
+
+.fm-resilience-icon-btn:hover:not(:disabled) {
+  color: var(--fg-1);
+  background: var(--bg-1);
+}
+
+.fm-resilience-icon-btn[data-danger]:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-dim);
+}
+
+.fm-resilience-icon-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring-inset);
+}
+
+.fm-resilience-icon-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
+}
+
+.fm-resilience-empty {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--settings-quiet-fg, var(--fg-3));
+}
+
+.fm-resilience-add {
+  display: flex;
+  align-items: center;
+  padding-top: 2px;
+}
+
+.fm-resilience-pipeline {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-block: 8px;
+  padding-inline: 12px;
+  border-radius: var(--radius-m);
+  background: var(--bg-2);
+  border: 1px solid var(--line-1);
+}
+
+.fm-resilience-pipeline-row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fm-resilience-pipeline-models {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--fg-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.fm-resilience-pipeline-models[data-empty] {
+  color: var(--settings-quiet-fg, var(--fg-3));
+}
+
+.fm-resilience-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding-block: 11px;
+  padding-inline: 18px;
+}
+
+.fm-resilience-toggle-row + .fm-resilience-toggle-row {
+  border-top: 1px solid var(--line-1);
+}
+
+.fm-resilience-subtoggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding-block: 11px;
+  padding-inline: 18px;
+  border: 0;
+  border-top: 1px solid var(--line-1);
+  background: transparent;
+  color: var(--fg-2);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  text-align: start;
+  cursor: pointer;
+}
+
+.fm-resilience-subtoggle:hover {
+  color: var(--fg-1);
+  background: var(--bg-2);
+}
+
+.fm-resilience-subtoggle:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring-inset);
+}
+
+.fm-resilience-subtoggle[aria-expanded="true"] .fm-subs-chevron {
+  transform: rotate(180deg);
+}
+
+.fm-resilience-subcount {
+  font-family: var(--font-mono);
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--settings-quiet-fg, var(--fg-3));
+}

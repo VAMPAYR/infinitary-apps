@@ -281,6 +281,8 @@ const isolatedUnit = [
   "src/core/orchestrator/firstmateRunout.test.ts",
   // It loads the Claude SDK through the first mate's harness.
   "src/core/orchestrator/firstmateAgent.appToolWords.test.ts",
+  // Same utilityQos mock + Claude SDK harness isolation for First Mate failover/restricted chains.
+  "src/core/orchestrator/firstmateResilience.test.ts",
 ];
 
 // The in-memory cohorts share one group, so one count: a worker per core but
