@@ -3,6 +3,7 @@ import {
   type CutOff,
   type CutOffClass,
   isAuthFailureMessage,
+  isProviderSafetyRefusal,
 } from "./authFailure";
 import { CLAUDE_ACCESS_REFUSED_LINE, type ClaudeAccessSource } from "./claudeAccess";
 import { HERE } from "./deviceNames";
@@ -108,6 +109,7 @@ export type TypedFailure = {
 };
 
 const PROVIDER_REFUSED_LINE = "the provider refused the crewmate's request";
+const SAFETY_REFUSED_LINE = "the provider refused this request under its safety policy";
 const SIGN_IN_LINE = "the provider did not accept your sign-in - sign in again";
 const ALLOWANCE_LINE = "your plan's allowance ran out - it comes back when it resets";
 
@@ -200,6 +202,10 @@ const CREW_CONVERSATION_FULL_LINE =
 
 const RULES: readonly Rule[] = [
   ...GIT_RULES,
+  {
+    test: (error) => isProviderSafetyRefusal(error) && !isAuthFailureMessage(error),
+    line: SAFETY_REFUSED_LINE,
+  },
   {
     test: (error) => isAuthFailureMessage(error) || error.includes("No signed-in model"),
     line: SIGN_IN_LINE,
@@ -382,6 +388,7 @@ export function crewProblem(error: string | undefined, typed?: TypedFailure): st
   if (typed?.refused && !typed.cutOff && !typed.bypassWithheld) return PROVIDER_REFUSED_LINE;
   const line = plainProblem(error, typed);
   if (line === CONVERSATION_FULL_LINE) return CREW_CONVERSATION_FULL_LINE;
+  if (line === SAFETY_REFUSED_LINE && !typed?.cutOff) return PROVIDER_REFUSED_LINE;
   const raw = error ?? "";
   return line === PLAIN_PROBLEM_FALLBACK &&
     !typed?.cutOff &&

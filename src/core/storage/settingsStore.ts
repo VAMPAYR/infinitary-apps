@@ -129,6 +129,7 @@ const firstmateMovedFromSchema = z.object({
   offered: z.boolean().optional(),
   model: piModelRefViewSchema.optional(),
   autoMoved: z.boolean().optional(),
+  movedAt: z.number().optional(),
 });
 
 /** A check of existing tasks kept across a restart (`getTagCheck`). */

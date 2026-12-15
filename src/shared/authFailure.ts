@@ -68,7 +68,42 @@ const PI_PREFLIGHT_PATTERNS: readonly RegExp[] = [
   /^Authentication failed for "/m,
 ];
 
+/** HTTP 401 status shapes, which always indicate a credential failure. */
+const HTTP_401_PATTERNS: readonly RegExp[] = [
+  /^\s*401\b/,
+  /\(401\)/,
+  /\b(?:status(?:\s+code)?|code)["']?\s*[:=]?\s*["']?401\b/i,
+  /\b401\s+unauthorized\b/i,
+];
+
+/**
+ * Provider safety or content-policy refusal payloads that some APIs (such as
+ * xAI) return with HTTP 403. Re-signing in never resolves a content refusal,
+ * so these must route as policy refusals instead of auth failures.
+ */
+const SAFETY_REFUSAL_ERROR_PATTERNS: readonly RegExp[] = [
+  /\bi(?:'m|\s+am)\s+sorry[,\s]+i\s+(?:cannot|can't|am\s+unable\s+to)\s+(?:help|assist|comply|fulfill)\s+with\s+that(?:\s+request)?\b/i,
+  /\b(?:cannot|can't|unable\s+to)\s+(?:help|assist|comply|fulfill)\s+with\s+that\s+request\b/i,
+  /\b(?:content|safety|usage)\s+policy\s+(?:violation|block|blocked|refusal|restriction)/i,
+  /\b(?:prohibited_content|safety_refusal|content_filter|policy_violation|harmful_content|safeguard_refusal|content_policy_violation|moderation_blocked)\b/i,
+  /\brequest\s+was\s+(?:blocked|refused|rejected)\s+(?:by|due\s+to)\s+(?:our\s+)?(?:safety|content|moderation|policy)/i,
+  /\bviolat(?:es?|ed|ing)\s+(?:our\s+)?(?:safety|content|usage|acceptable\s+use)\s+polic/i,
+  /\bsafety\s+(?:filter|filters|guardrail|guardrails|system)\s+(?:blocked|refused|rejected|triggered)/i,
+];
+
+export function isProviderSafetyRefusal(message: string): boolean {
+  return SAFETY_REFUSAL_ERROR_PATTERNS.some((pattern) => pattern.test(message));
+}
+
 export function isAuthFailureMessage(message: string): boolean {
+  if (
+    isProviderSafetyRefusal(message) &&
+    !HTTP_401_PATTERNS.some((pattern) => pattern.test(message)) &&
+    !AUTH_CODE_PATTERN.test(message) &&
+    !PI_PREFLIGHT_PATTERNS.some((pattern) => pattern.test(message))
+  ) {
+    return false;
+  }
   return (
     STATUS_PATTERNS.some((pattern) => pattern.test(message)) ||
     REASON_PHRASE_PATTERN.test(message) ||

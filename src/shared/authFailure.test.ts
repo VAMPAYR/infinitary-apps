@@ -4,6 +4,7 @@ import {
   isAuthFailureMessage,
   isLapsedRefresh,
   isOutOfCreditsRefusal,
+  isProviderSafetyRefusal,
 } from "./authFailure";
 
 describe("isAuthFailureMessage", () => {
@@ -68,6 +69,24 @@ describe("isAuthFailureMessage", () => {
     expect(isAuthFailureMessage("refresh token expired")).toBe(false);
     expect(isAuthFailureMessage("the author of this commit is unknown")).toBe(false);
     expect(isAuthFailureMessage("sign in sheet processing complete")).toBe(false);
+  });
+
+  it("never classifies HTTP 403 safety or content-policy refusals as sign-in failures", () => {
+    const xaiSafety = 'xai API error (403): 403 "I\'m sorry, I can\'t help with that request."';
+    expect(isProviderSafetyRefusal(xaiSafety)).toBe(true);
+    expect(isAuthFailureMessage(xaiSafety)).toBe(false);
+
+    const policy403 =
+      '403: {"error":{"code":"content_policy_violation","message":"Request was blocked by our safety policy."}}';
+    expect(isProviderSafetyRefusal(policy403)).toBe(true);
+    expect(isAuthFailureMessage(policy403)).toBe(false);
+
+    // Explicit HTTP 401 or auth machine codes stay auth failures even beside apology prose.
+    expect(
+      isAuthFailureMessage('401 Unauthorized: "I\'m sorry, I can\'t help with that request."'),
+    ).toBe(true);
+    expect(isAuthFailureMessage('403: {"error":"account disabled"}')).toBe(true);
+    expect(isAuthFailureMessage("Error Code 403: Forbidden")).toBe(true);
   });
 });
 

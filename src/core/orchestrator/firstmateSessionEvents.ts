@@ -1,5 +1,6 @@
 import type { AgentEmote } from "@shared/emotes";
 import { PROGRESS_TOOL_NAMES } from "@shared/events";
+import { looksLikeSafetyRefusal } from "@shared/firstmateResilience";
 import { SEAT_COMMAND_TOOL_NAME } from "../axi/seatCommands";
 import type { SessionEvent } from "../session/session";
 import type { AskCapture } from "./askCapture";
@@ -178,7 +179,12 @@ export class FirstmateSessionEvents {
         this.host.turn.pausing = pausing;
         if (this.host.turn.pausing) return;
       }
-      if (!this.host.turn.contextOverflow || this.host.contextRecoveryAttempted()) {
+      const willEscalateRestricted =
+        looksLikeSafetyRefusal(event.error) && this.host.seat.canEscalateRestricted();
+      if (
+        !willEscalateRestricted &&
+        (!this.host.turn.contextOverflow || this.host.contextRecoveryAttempted())
+      ) {
         this.host.seat.raiseSessionFailureCard(event.error);
       }
     } else if (event.type === "turn_end" || event.type === "tool_end") {

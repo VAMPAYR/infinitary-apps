@@ -231,4 +231,102 @@ describe("First Mate unlimited failover and restricted-task chains", () => {
     expect(t.specs.at(-1)?.model).toEqual(CLAUDE_MODEL);
     expect(notes(t.events).some((line) => line.includes("for standard work"))).toBe(true);
   });
+
+  it("routes xAI HTTP 403 safety refusals to the restricted chain without raising a sign-in card and rotates the Pi session on return", async () => {
+    const t = setupMultiProviderSeat();
+    t.settings.setFirstmateBinding(GROK_MODEL, GROK_ACCOUNT);
+    t.settings.setFirstmateResilience({
+      fallbacks: [CLAUDE_MODEL, CUSTOM_PRIMARY],
+      restrictedModels: [CUSTOM_PRIMARY, LOCAL_WORKER],
+      restrictedOnlyOfferings: [],
+      restrictedCrewPlanners: [],
+      restrictedCrewImplementers: [],
+      autoSameLevelFailover: true,
+      autoReturnToPrimary: true,
+      restrictedImplementerFreshRetries: 1,
+    });
+
+    await t.agent.converse("run authorized verification workflow");
+    const grokSession = t.sessions[0] as FakeSession;
+    expect(t.specs[0]?.model).toEqual(GROK_MODEL);
+
+    // xAI returns HTTP 403 with its safety refusal sentence -> NOT a sign-in card!
+    grokSession.emit({
+      type: "turn_failed",
+      taskId: "firstmate",
+      error: 'xai API error (403): 403 "I\'m sorry, I can\'t help with that request."',
+    });
+    grokSession.emit({ type: "turn_end", taskId: "firstmate" });
+    grokSession.emit({ type: "turn_closed" });
+    grokSession.resolveNextPrompt();
+    await tick();
+
+    const restrictedSession = await waitForSession(
+      t.sessions,
+      1,
+      "run authorized verification workflow",
+    );
+    expect(t.cards()).toEqual([]);
+    expect(t.settings.getFirstmateModel()).toEqual(CUSTOM_PRIMARY);
+    expect(restrictedSession.prompts.some((p) => p.includes("run authorized verification workflow"))).toBe(
+      true,
+    );
+
+    // Restricted First Mate finishes cleanly.
+    await finishCleanTurn(restrictedSession, "Dispatched verification.");
+
+    // Next normal prompt restores Grok AND clears the Pi resume pointer so Grok
+    // does not re-send restricted history and re-trigger xAI's 403 filter.
+    t.settings.setFirstmateSessionFile("C:\\fake\\poisoned-session.jsonl");
+    await t.agent.converse("summarize changelog");
+    await waitForSession(t.sessions, 2, "summarize changelog");
+
+    expect(t.settings.getFirstmateModel()).toEqual(GROK_MODEL);
+    expect(t.specs.at(-1)?.resume).toBeUndefined();
+    expect(t.cards()).toEqual([]);
+  });
+
+  it("enforces a cooldown before auto-returning after a non-quota refusal failover", async () => {
+    const t = setupMultiProviderSeat();
+    t.settings.setFirstmateBinding(GROK_MODEL, GROK_ACCOUNT);
+    t.settings.setFirstmateResilience({
+      fallbacks: [CUSTOM_PRIMARY],
+      restrictedModels: [],
+      restrictedOnlyOfferings: [],
+      restrictedCrewPlanners: [],
+      restrictedCrewImplementers: [],
+      autoSameLevelFailover: true,
+      autoReturnToPrimary: true,
+      restrictedImplementerFreshRetries: 1,
+    });
+
+    await t.agent.converse("draft architecture note");
+    const grokSession = t.sessions[0] as FakeSession;
+    grokSession.emit({
+      type: "turn_failed",
+      taskId: "firstmate",
+      error: "503 Service Unavailable",
+    });
+    grokSession.emit({ type: "turn_end", taskId: "firstmate" });
+    grokSession.emit({ type: "turn_closed" });
+    grokSession.resolveNextPrompt();
+    await tick();
+
+    const fallbackSession = await waitForSession(t.sessions, 1, "draft architecture note");
+    expect(t.settings.getFirstmateModel()).toEqual(CUSTOM_PRIMARY);
+    await finishCleanTurn(fallbackSession, "Draft ready.");
+
+    // 30 seconds later, quota refresh must NOT ping-pong back to Grok immediately.
+    vi.advanceTimersByTime(30_000);
+    t.agent.onQuotaRefreshed();
+    await tick();
+    expect(t.settings.getFirstmateModel()).toEqual(CUSTOM_PRIMARY);
+
+    // After the 10-minute cooldown elapses, primary auto-return succeeds cleanly.
+    vi.advanceTimersByTime(10 * 60_000);
+    t.agent.onQuotaRefreshed();
+    await tick();
+    expect(t.settings.getFirstmateModel()).toEqual(GROK_MODEL);
+    expect(t.settings.getFirstmateMovedFrom()).toBeNull();
+  });
 });

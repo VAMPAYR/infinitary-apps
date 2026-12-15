@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isProviderSafetyRefusal } from "./authFailure";
 import { offeringKey } from "./modelSlots";
 import { type PiModelRefView, piModelRefViewSchema } from "./quota";
 
@@ -107,5 +108,8 @@ export function looksLikeSafetyRefusal(text: string | undefined | null): boolean
   if (!text) return false;
   const sample = text.trim();
   if (!sample) return false;
-  return SAFETY_REFUSAL_PATTERNS.some((pattern) => pattern.test(sample));
+  return (
+    isProviderSafetyRefusal(sample) ||
+    SAFETY_REFUSAL_PATTERNS.some((pattern) => pattern.test(sample))
+  );
 }

@@ -376,4 +376,13 @@ describe("a crewmate's refused request", () => {
     expect(bound).not.toBe(turnRefusalWords(words, { serverReason: "max_tokens: too large" }));
     expect(bound).not.toBe(turnRefusalWords(words, {}));
   });
+
+  it("reads HTTP 403 safety refusals as policy refusals rather than sign-in errors", () => {
+    const xaiSafety = 'xai API error (403): 403 "I\'m sorry, I can\'t help with that request."';
+    expect(plainProblem(xaiSafety)).toBe(
+      "the provider refused this request under its safety policy",
+    );
+    expect(crewProblem(xaiSafety)).toBe("the provider refused the crewmate's request");
+    expect(isProviderRefusal(xaiSafety)).toBe(true);
+  });
 });

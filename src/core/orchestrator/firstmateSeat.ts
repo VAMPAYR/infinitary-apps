@@ -68,6 +68,9 @@ import { digestFor, seatBackendOf, seatIdentity } from "./seatDigest";
  */
 const RUNAWAY_REFUSE_AFTER = 2;
 
+/** Minimum wait before auto-returning to a seat that failed with a non-quota refusal error. */
+const AUTO_REFUSAL_RETURN_COOLDOWN_MS = 10 * 60_000;
+
 /** The inbox ref the moved seat's wake rides (W1 S9). */
 const SEAT_MOVED_REF = "seat-moved";
 
@@ -954,6 +957,7 @@ export class FirstmateSeat {
             class: reason,
             ...(currentModel ? { model: currentModel } : {}),
             autoMoved: true,
+            movedAt: (this.options.now ?? Date.now)(),
           });
         }
         flagship?.record("moved", targetAccountId, [
@@ -1063,6 +1067,7 @@ export class FirstmateSeat {
         this.paused = undefined;
         this.options.supervisor.cards.hostCards.withdrawFirstmatePauseCards("moved");
         this.options.supervisor.cards.hostCards.withdrawHostCard(FIRSTMATE_FAILURE_CARD_ID, "moved");
+        this.options.supervisor.cards.hostCards.clearAuthDecisionCard(FIRSTMATE_SIGN_IN_CARD_ID);
         this.options.settings.setFirstmateBinding(candidate, targetAccountId);
         this.options.inbox.movedProvider(FIRSTMATE_RECIPIENT);
         this.detach();
@@ -1120,6 +1125,22 @@ export class FirstmateSeat {
           },
           fromIdentity: priorSeat.identity,
         };
+      }
+      // Rotate the Pi transcript pointer when returning from a restricted Pi
+      // seat to a standard Pi provider so restricted history does not trigger
+      // upstream safety filters (such as xAI HTTP 403) on later standard turns.
+      // The prior JSONL file remains archived on disk; the fresh session opens
+      // with the bounded seat-moved digest.
+      const restrictedKeys = new Set(
+        this.options.settings
+          .getFirstmateResilience()
+          .restrictedModels.map((ref) => `${ref.provider}/${ref.id}`),
+      );
+      if (
+        backendForProvider(restore.model.provider) === "pi" &&
+        !restrictedKeys.has(`${restore.model.provider}/${restore.model.id}`)
+      ) {
+        this.options.settings.setFirstmateSessionFile(null);
       }
       this.options.settings.setFirstmateBinding(restore.model, served.accountId ?? restore.accountId);
       this.detach();
@@ -1383,7 +1404,13 @@ export class FirstmateSeat {
       );
       return;
     }
-    const back = !flagship.pause(movedFrom.accountId);
+    const now = (this.options.now ?? Date.now)();
+    const refusalCoolingDown =
+      movedFrom.autoMoved === true &&
+      movedFrom.class === "refused" &&
+      movedFrom.movedAt !== undefined &&
+      now - movedFrom.movedAt < AUTO_REFUSAL_RETURN_COOLDOWN_MS;
+    const back = !flagship.pause(movedFrom.accountId) && !refusalCoolingDown;
     const resilience = this.options.settings.getFirstmateResilience();
     if (
       back &&
