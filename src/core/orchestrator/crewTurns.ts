@@ -136,6 +136,11 @@ export class CrewTurns {
     this.failover.reconcileNoHeadroomTasks();
   }
 
+  /** Execute a direct host-owned restricted handoff when the captain explicitly requests one. */
+  tryCaptainRestrictedHandoff(taskId: string, captainWords: string, cardId?: string): boolean {
+    return this.failover.tryCaptainRestrictedHandoff(taskId, captainWords, cardId);
+  }
+
   /**
    * A commissioned worktree can build before the crewmate's first turn
    * (interaction P0, WI-7): dependencies install from the shared pnpm store,
@@ -1375,14 +1380,13 @@ export class CrewTurns {
           );
       });
     } else if (
-      report &&
       declared?.finished !== true &&
-      looksLikeSafetyRefusal(report) &&
+      (looksLikeSafetyRefusal(report) || looksLikeSafetyRefusal(finalText)) &&
       this.failover.canHandleSafetyRefusal(task)
     ) {
       resilienceOwned = true;
-      void this.failover.handleSafetyRefusal(task, report).then((moved) => {
-        if (!moved) {
+      void this.failover.handleSafetyRefusal(task, report || finalText || "").then((moved) => {
+        if (!moved && report) {
           this.sorting.sortReport(task, report, { filed, withdrawn, relayed, closingText }, declared);
         }
       });

@@ -329,4 +329,46 @@ describe("First Mate unlimited failover and restricted-task chains", () => {
     expect(t.settings.getFirstmateModel()).toEqual(GROK_MODEL);
     expect(t.settings.getFirstmateMovedFrom()).toBeNull();
   });
+
+  it("escalates First Mate to the restricted chain even when it called read or card tools before refusing a handoff", async () => {
+    const t = setupMultiProviderSeat();
+    t.settings.setFirstmateBinding(GROK_MODEL, GROK_ACCOUNT);
+    t.settings.setFirstmateResilience({
+      fallbacks: [CLAUDE_MODEL],
+      restrictedModels: [CUSTOM_PRIMARY, LOCAL_WORKER],
+      restrictedOnlyOfferings: [],
+      restrictedCrewPlanners: [],
+      restrictedCrewImplementers: [],
+      autoSameLevelFailover: true,
+      autoReturnToPrimary: true,
+      restrictedImplementerFreshRetries: 1,
+    });
+
+    await t.agent.converse("follow up on the blocked task");
+    const grokSession = t.sessions[0] as FakeSession;
+    expect(t.specs[0]?.model).toEqual(GROK_MODEL);
+
+    // First Mate calls read-only + emit_card tools (no spawn/update_task) and refuses delegation.
+    grokSession.emit({ type: "tool_start", taskId: "firstmate", callId: "c1", toolName: "tasks" });
+    grokSession.emit({
+      type: "tool_start",
+      taskId: "firstmate",
+      callId: "c2",
+      toolName: "emit_card",
+    });
+    await finishCleanTurn(
+      grokSession,
+      "I refused assigning another worker to finish that reproduction.",
+    );
+
+    const restrictedSession = await waitForSession(
+      t.sessions,
+      1,
+      "follow up on the blocked task",
+    );
+    expect(t.settings.getFirstmateModel()).toEqual(CUSTOM_PRIMARY);
+    expect(restrictedSession.prompts.some((p) => p.includes("follow up on the blocked task"))).toBe(
+      true,
+    );
+  });
 });

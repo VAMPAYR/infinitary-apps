@@ -394,9 +394,12 @@ export class Router {
     // models admitted by slot membership alone in `unowned`: both are served there.
     const served = [...pooled, ...(options.pool?.leftOut ?? []), ...(options.pool?.unowned ?? [])];
     const usable = [...input.available, ...(input.unowned ?? [])];
+    const switchInput = { ...input, restrictedOnlyKeys: undefined };
     return (assigned.length > 0 ? assigned : placedModels(input)).map(({ ref, slots }) => {
       // Served, but Use on, the crew's approval mode or the reader fence leaves it out.
-      const miss = has(served, ref) && !has(usable, ref) ? "kept" : preferenceMissKind(input, ref);
+      // Explicit captain switches always unlock restricted-only models placed on the board.
+      const miss =
+        has(served, ref) && !has(usable, ref) ? "kept" : preferenceMissKind(switchInput, ref);
       return { ref, slots, ...(miss ? { miss } : {}) };
     });
   }

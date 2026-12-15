@@ -1553,6 +1553,9 @@ export class CrewSteer {
     if (!this.core.tasks.has(taskId) && !record.sessionFile) {
       return { ok: false, text: "This task's crewmate has not started yet." };
     }
+    if (text && this.core.turns.tryCaptainRestrictedHandoff(taskId, text)) {
+      return { ok: true };
+    }
     try {
       const kept: MessageFile[] = [];
       const textBlock = files ? withPastedFiles("", files, kept) : "";

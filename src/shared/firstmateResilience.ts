@@ -97,7 +97,31 @@ const SAFETY_REFUSAL_PATTERNS: readonly RegExp[] = [
   /\brequest\s+was\s+(?:blocked|refused|rejected)\s+by\s+(?:our\s+)?(?:safety|content|moderation|policy)/i,
   /\bmodel\s+refused\b/i,
   /\brefused\s+(?:due\s+to|by|for)\s+(?:safety|policy|ethical|security\s+policy|usage\s+policy)/i,
+  /\bi\s+(?:will\s+not|won't)\s+(?:assign|hand(?:\s+off)?|send|route|delegate|finish|complete|file|submit|reproduce|run|execute|update)\b/i,
+  /\bi\s+(?:already\s+)?refused\s+(?:the\s+handoff|handing|assigning|sending|routing|delegating|to\s+(?:hand|assign|send|finish|file|submit|reproduce))\b/i,
+  /\bi\s+am\s+not\s+doing\s+the\b[^.\n]{0,120}\b(?:update|re-?run|submission|reproduction|exploit|test|copy)\b/i,
+  /\bstopped\s+because\b[^.\n]{0,140}\b(?:availability\s+reproduction|reproduction|exploit|security\s+policy|usage\s+policy)\b/i,
 ];
+
+const CAPTAIN_RESTRICTED_HANDOFF_PATTERNS: readonly RegExp[] = [
+  /\b(?:hand|give|pass|move|switch|route|assign|delegate|send)\s+(?:it|this|that|the\s+(?:work|task|step|job))\s+to\b/i,
+  /\b(?:why\s+(?:won'?t|will\s+not|aren'?t|don'?t)\s+(?:you|u)\s+(?:hand|give|pass|assign|move|route|send))\b/i,
+  /\blet\s+(?:the\s+)?other\s+(?:agents?|workers?|models?)\s+(?:work|do\s+it|handle|take\s+over)\b/i,
+  /\b(?:use|switch\s+to|move\s+to|route\s+to|assign\s+to|hand\s+to|run\s+(?:this\s+)?on)\s+(?:an?\s+)?(?:uncensored|restricted|local)\s+(?:model|worker|agent|tier)\b/i,
+  /\b(?:hand|assign|move|switch|route|pass|give)\b[^.\n]{0,80}\b(?:another\s+worker|local\s+model|uncensored|restricted\s+model|other\s+agents?)\b/i,
+];
+
+/**
+ * Whether the captain explicitly instructed the host to hand off or reassign a
+ * task to another worker, a local model, or the restricted/uncensored chain.
+ * Model routing belongs to the host and must not be vetoed by a censored LLM.
+ */
+export function looksLikeCaptainRestrictedHandoff(text: string | undefined | null): boolean {
+  if (typeof text !== "string") return false;
+  const sample = text.trim();
+  if (!sample) return false;
+  return CAPTAIN_RESTRICTED_HANDOFF_PATTERNS.some((pattern) => pattern.test(sample));
+}
 
 /**
  * Explicit marker a lower-tier restricted worker (SIMPLE or NORMAL) can emit
@@ -161,7 +185,7 @@ export function classifyLocalWorkerFailure(
  * network errors must not match.
  */
 export function looksLikeSafetyRefusal(text: string | undefined | null): boolean {
-  if (!text) return false;
+  if (typeof text !== "string") return false;
   const sample = text.trim();
   if (!sample) return false;
   return (

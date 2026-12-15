@@ -349,6 +349,9 @@ export class CardActions {
     }
     const taskId = card.taskId;
     if (taskId) {
+      if (this.core.turns.tryCaptainRestrictedHandoff(taskId, typed, id)) {
+        return this.core.cards.thread(id);
+      }
       // The card stays shown with its thread while its author answers;
       // this one line is the send's record in the feed (the captain's Q2 A).
       const crewmate = this.core.tasks.get(taskId)?.crewmate ?? "the crewmate";

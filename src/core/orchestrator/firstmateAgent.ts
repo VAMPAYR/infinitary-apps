@@ -1453,10 +1453,13 @@ export class FirstmateAgent {
     const cutOff = end.failure?.cutOff;
     const pausing = end.failure?.pausing ?? false;
     const safetyRefusalError = failed && looksLikeSafetyRefusal(end.failure?.error);
+    const executedWorkTool = this.turn.tools.some((tool) =>
+      ["spawn_crewmate", "update_task", "steer_crewmate", "create_task", "start_task"].includes(
+        tool,
+      ),
+    );
     const safetyRefusalReply =
-      !failed &&
-      this.turn.tools.length === 0 &&
-      looksLikeSafetyRefusal(this.turn.closingText);
+      !failed && !executedWorkTool && looksLikeSafetyRefusal(this.turn.closingText);
     const escalatingRestricted =
       (safetyRefusalError || safetyRefusalReply) && this.seat.canEscalateRestricted();
     if (inboxRows && inboxRows.length > 0) {

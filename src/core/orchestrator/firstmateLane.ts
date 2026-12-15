@@ -1,4 +1,7 @@
-import { looksLikeSafetyRefusal } from "@shared/firstmateResilience";
+import {
+  looksLikeCaptainRestrictedHandoff,
+  looksLikeSafetyRefusal,
+} from "@shared/firstmateResilience";
 import { frameServedInput, type ServedSegmentInput } from "@shared/servedFrame";
 import { withSeatWords } from "../axi/appToolWords";
 import type { CaptainInputPlace } from "../devices/captainPlaces";
@@ -61,7 +64,11 @@ export function batchRequiresRestrictedFirstmate(
         }
       }
     }
-    if (typeof row.text === "string" && looksLikeSafetyRefusal(row.text)) {
+    if (
+      typeof row.text === "string" &&
+      (looksLikeSafetyRefusal(row.text) ||
+        (row.origin === "captain" && looksLikeCaptainRestrictedHandoff(row.text)))
+    ) {
       return true;
     }
     for (const id of taskIds) {

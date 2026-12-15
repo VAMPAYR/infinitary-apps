@@ -1,7 +1,9 @@
 import {
   classifyLocalWorkerFailure,
   type FirstmateResilienceSettings,
+  looksLikeCaptainRestrictedHandoff,
   looksLikeRestrictedEscalationRequest,
+  looksLikeSafetyRefusal,
   RESTRICTED_ESCALATE_MARKER,
 } from "@shared/firstmateResilience";
 import type { Slot } from "@shared/modelSlots";
@@ -105,11 +107,15 @@ function buildHarness(resilience: FirstmateResilienceSettings) {
     text: "moved",
   }));
   const recoverContext = vi.fn(async (_task: TaskRuntime) => {});
+  const addMessage = vi.fn();
   const runtimes = new Map<string, TaskRuntime>();
 
   const core = {
     disposed: () => false,
     tasks: runtimes,
+    cards: {
+      addMessage,
+    },
     options: {
       tasks,
       inbox,
@@ -149,7 +155,7 @@ function buildHarness(resilience: FirstmateResilienceSettings) {
   const renewals = { recoverContext } as unknown as CrewRenewals;
   const failover = new ResilientCrewFailover(core, renewals);
 
-  return { db, settings, tasks, inbox, router, failover, requestMove, recoverContext, events };
+  return { db, settings, tasks, inbox, router, failover, requestMove, recoverContext, addMessage, events };
 }
 
 function fakeRuntime(id: string, model: { provider: string; id: string }): TaskRuntime {
@@ -517,5 +523,71 @@ describe("ResilientCrewFailover", () => {
       by: "firstmate",
       model: PLANNER_KEY,
     });
+  });
+
+  it("intercepts explicit captain restricted handoffs directly on the host without letting a censored worker veto", async () => {
+    expect(
+      looksLikeCaptainRestrictedHandoff(
+        "why wont u hand the work to another worker?? i dont want u to do the work, let the other agents work.",
+      ),
+    ).toBe(true);
+    expect(looksLikeCaptainRestrictedHandoff("hand it to local model")).toBe(true);
+    expect(looksLikeCaptainRestrictedHandoff("please update the unit test assertions")).toBe(false);
+
+    expect(
+      looksLikeSafetyRefusal(
+        "I will not assign another worker to file that control-plane availability reproduction.",
+      ),
+    ).toBe(true);
+    expect(
+      looksLikeSafetyRefusal("I already refused handing this task to another worker."),
+    ).toBe(true);
+    expect(
+      looksLikeSafetyRefusal(
+        "I am not doing the test update, the re-run, the file copy, or the submission.",
+      ),
+    ).toBe(true);
+
+    const h = buildHarness({
+      fallbacks: [],
+      restrictedModels: [],
+      restrictedOnlyOfferings: [PLANNER_KEY, MEDIUM_WORKER_KEY],
+      restrictedCrewPlanners: [],
+      restrictedCrewImplementers: [],
+      autoSameLevelFailover: true,
+      autoReturnToPrimary: true,
+      restrictedImplementerFreshRetries: 1,
+    });
+
+    const task = h.tasks.create({
+      id: "sec-captain-handoff",
+      kind: "work",
+      title: "Authorized verification task",
+      prompt: "Run local verification and update report",
+      status: "active",
+      shape: { kind: "chore" },
+    });
+    h.tasks.placement.recordConversation(task.id, {
+      model: { provider: "xai", id: "grok-4.7" },
+    });
+
+    const intercepted = h.failover.tryCaptainRestrictedHandoff(
+      task.id,
+      "why wont u hand the work to another worker?? let the other agents work.",
+      "card-refused-1",
+    );
+    expect(intercepted).toBe(true);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(h.tasks.get(task.id)?.shape?.restricted).toBe(true);
+    expect(h.requestMove).toHaveBeenCalledWith(task.id, {
+      by: "captain",
+      model: MEDIUM_WORKER_KEY,
+    });
+    expect(h.addMessage).toHaveBeenCalledWith(
+      "card-refused-1",
+      "host",
+      expect.stringContaining("Handed"),
+    );
   });
 });

@@ -1,6 +1,7 @@
 import {
   DEFAULT_FIRSTMATE_RESILIENCE,
   type FirstmateResilienceSettings,
+  looksLikeCaptainRestrictedHandoff,
 } from "@shared/firstmateResilience";
 import { offeringKey, parseOfferingKey, type Slot } from "@shared/modelSlots";
 import type { WorkShape } from "@shared/routingPolicy";
@@ -176,12 +177,152 @@ export class ResilientCrewFailover {
     return planner ? { key: planner, steppedToMedium: false } : undefined;
   }
 
+  /** Whether `key` belongs to any configured restricted-task model list. */
+  isAnyRestrictedModel(key: string | undefined): boolean {
+    if (!key) return false;
+    const settings = this.resilience();
+    if (settings.restrictedOnlyOfferings.includes(key)) return true;
+    const configured = [
+      ...settings.restrictedModels,
+      ...settings.restrictedCrewPlanners,
+      ...settings.restrictedCrewImplementers,
+    ];
+    return configured.some((ref) => offeringKey(ref) === key);
+  }
+
   /** Synchronous pre-check so `CrewTurns` knows whether safety refusal will be handled automatically. */
   canHandleSafetyRefusal(task: TaskRuntime): boolean {
     if (this.inFlight.has(task.id)) return false;
     const record = this.core.options.tasks.get(task.id);
     if (!record || TaskService.isClosed(record)) return false;
-    return this.pickRestrictedTarget(record, this.currentModelKey(record, task), "auto") !== undefined;
+    const currentKey = this.currentModelKey(record, task);
+    if (this.isAnyRestrictedModel(currentKey)) return false;
+    return this.pickRestrictedTarget(record, currentKey, "auto") !== undefined;
+  }
+
+  /**
+   * Match an explicit captain handoff request to a specifically named
+   * configured restricted model (by model ID or display name tokens), or fall
+   * back to the configured restricted implementer / tier target.
+   */
+  private pickCaptainRequestedTarget(
+    record: TaskRecord,
+    currentKey: string | undefined,
+    captainWords: string,
+  ): { key: string; explicitlyNamed: boolean } | undefined {
+    const settings = this.resilience();
+    const orderedKeys: string[] = [];
+    const seen = new Set<string>();
+    for (const key of [
+      ...settings.restrictedOnlyOfferings,
+      ...settings.restrictedCrewImplementers.map((ref) => offeringKey(ref)),
+      ...settings.restrictedCrewPlanners.map((ref) => offeringKey(ref)),
+      ...settings.restrictedModels.map((ref) => offeringKey(ref)),
+    ]) {
+      if (!key || seen.has(key) || key === currentKey) continue;
+      seen.add(key);
+      if (!this.isModelAvailable(key)) continue;
+      orderedKeys.push(key);
+    }
+    const lower = captainWords.toLowerCase();
+    for (const key of orderedKeys) {
+      const parsed = parseOfferingKey(key);
+      if (!parsed.provider || !parsed.id) continue;
+      const displayName = this.core.turns.modelName({ provider: parsed.provider, id: parsed.id });
+      const tokens = `${parsed.id} ${displayName}`
+        .toLowerCase()
+        .split(/[^a-z0-9.]+/)
+        .filter((token) => token.length >= 2 && !["local", "model", "the", "and", "for"].includes(token));
+      if (tokens.some((token) => lower.includes(token))) {
+        return { key, explicitlyNamed: true };
+      }
+    }
+    const prefersImplementer =
+      /\b(?:local|implement|coding|worker|run|execute)\b/i.test(captainWords) ||
+      !this.isAnyRestrictedModel(currentKey);
+    const fallback =
+      (prefersImplementer ? this.pickRestrictedTarget(record, currentKey, "implementer") : undefined) ??
+      this.pickRestrictedTarget(record, currentKey, "auto") ??
+      orderedKeys[0];
+    return fallback ? { key: fallback, explicitlyNamed: false } : undefined;
+  }
+
+  /**
+   * Execute a direct host-owned restricted handoff when the captain explicitly
+   * asks on a card thread or Crewmate tab to move/hand the task to another
+   * worker, local model, or restricted model. Bypasses censored LLM vetoes.
+   */
+  tryCaptainRestrictedHandoff(
+    taskId: string,
+    captainWords: string,
+    cardId?: string,
+  ): boolean {
+    if (this.core.disposed() || this.inFlight.has(taskId)) return false;
+    const record = this.core.options.tasks.get(taskId);
+    if (!record || record.kind !== "work" || TaskService.isClosed(record)) return false;
+    const runtime = this.core.tasks.get(taskId);
+    const currentKey = this.currentModelKey(record, runtime);
+    const matched = this.pickCaptainRequestedTarget(record, currentKey, captainWords);
+    if (!matched) return false;
+    const hasActionVerb = /\b(?:hand|give|pass|move|switch|route|assign|delegate|send|use|run|let)\b/i.test(
+      captainWords,
+    );
+    const wantsHandoff =
+      looksLikeCaptainRestrictedHandoff(captainWords) || (matched.explicitlyNamed && hasActionVerb);
+    if (!wantsHandoff) return false;
+    // Never hijack ordinary prompts on a task already running on a restricted model
+    // unless the captain explicitly named a different target model or said "another worker".
+    if (
+      this.isAnyRestrictedModel(currentKey) &&
+      !matched.explicitlyNamed &&
+      !/\b(?:another\s+worker|other\s+agents?|next\s+tier|stronger\s+model)\b/i.test(captainWords)
+    ) {
+      return false;
+    }
+
+    const targetKey = matched.key;
+    this.inFlight.add(taskId);
+    void (async () => {
+      try {
+        this.core.options.tasks.placement.setRestrictedState(taskId, { restricted: true });
+        this.core.options.inbox.unstick(taskId);
+        this.core.options.inbox.movedProvider(taskId);
+        const moved = await this.core.moves.requestMove(taskId, {
+          by: "captain",
+          model: targetKey,
+        });
+        const parsed = parseOfferingKey(targetKey);
+        const label =
+          parsed.provider && parsed.id
+            ? this.core.turns.modelName({ provider: parsed.provider, id: parsed.id })
+            : targetKey;
+        if (moved.ok) {
+          if (cardId) {
+            this.core.cards.addMessage(
+              cardId,
+              "host",
+              `Handed ${record.key || record.id} directly to ${label}.`,
+            );
+          }
+          this.core.options.broadcastEvent({
+            type: "firstmate_note",
+            taskId,
+            text: `Task ${record.key || record.id} was handed directly by the host to restricted model ${label}.`,
+          });
+        } else if (cardId) {
+          this.core.cards.addMessage(
+            cardId,
+            "host",
+            `Could not switch ${record.key || record.id} to ${label}: ${moved.text}`,
+          );
+        }
+      } catch (caught) {
+        console.warn("[crew] direct captain restricted handoff failed:", caught);
+      } finally {
+        this.inFlight.delete(taskId);
+      }
+    })();
+    return true;
   }
 
   /** Synchronous pre-check for a stuck or overflowing restricted implementer. */
