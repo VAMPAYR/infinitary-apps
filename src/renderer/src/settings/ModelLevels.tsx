@@ -1,4 +1,5 @@
 import type { CrewSpeed } from "@shared/crewSpeed";
+import { type SlotOrder, sortBySlotOrder } from "@shared/firstmateResilience";
 import * as m from "@shared/i18n/messages.generated";
 import type { ReasoningChoice, Slot, SlotModelView } from "@shared/modelSlots";
 import { offeringKey, SLOTS } from "@shared/modelSlots";
@@ -108,7 +109,60 @@ type Press = {
   stop: () => void;
 };
 
-type DragView = { key: string; from: LevelTarget; over: LevelTarget | null; keepBoth: boolean };
+type ReorderTarget = { targetKey: string; position: "before" | "after" };
+type DragView = {
+  key: string;
+  from: LevelTarget;
+  over: LevelTarget | null;
+  keepBoth: boolean;
+  reorder?: ReorderTarget | null;
+};
+
+const orderUpIcon = (
+  <svg
+    width="11"
+    height="11"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="m18 15-6-6-6 6" />
+  </svg>
+);
+
+const orderDownIcon = (
+  <svg
+    width="11"
+    height="11"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="m6 9 6 6 6-6" />
+  </svg>
+);
+
+function reorderTargetAt(
+  x: number,
+  y: number,
+  slot: Slot,
+  draggedKey: string,
+): ReorderTarget | null {
+  const row = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-drop-model]");
+  if (!row || row.getAttribute("data-drop-slot") !== slot) return null;
+  const targetKey = row.getAttribute("data-drop-model");
+  if (!targetKey || targetKey === draggedKey) return null;
+  const rect = row.getBoundingClientRect();
+  return { targetKey, position: y < rect.top + rect.height / 2 ? "before" : "after" };
+}
 
 /** The board's own instruction, which every pill's name points at. */
 const BOARD_HINT_ID = "models-board-hint";
@@ -178,6 +232,9 @@ export function ModelLevels({
   onTogglePin,
   isRestrictedOnly,
   onToggleRestrictedOnly,
+  slotOrder,
+  useSlotOrder,
+  onReorderSlot,
   onSetSlotMembership,
   onSetReasoning,
   onSetSpeed,
@@ -191,6 +248,10 @@ export function ModelLevels({
   /** Whether a model is marked Restricted-only (skipped on normal tasks, prioritized on restricted tasks). */
   isRestrictedOnly?: (model: SlotModelView) => boolean;
   onToggleRestrictedOnly?: (model: SlotModelView) => void;
+  /** Optional saved per-level priority order and active flag. */
+  slotOrder?: SlotOrder | undefined;
+  useSlotOrder?: boolean | undefined;
+  onReorderSlot?: ((slot: Slot, keys: string[]) => void) | undefined;
   /** Resolves false when the write was refused, so a move stops after its first half. */
   onSetSlotMembership: (key: string, slot: Slot, on: boolean) => Promise<boolean>;
   onSetSpeed?: (key: string, speed: CrewSpeed) => Promise<boolean>;
@@ -205,8 +266,8 @@ export function ModelLevels({
   const ghost = useRef<HTMLSpanElement | null>(null);
   /** A drop that ends on the pill it started from would otherwise open its panel. */
   const suppressClick = useRef(false);
-  const latest = useRef({ models, onSetSlotMembership });
-  latest.current = { models, onSetSlotMembership };
+  const latest = useRef({ models, slotOrder, onReorderSlot, onSetSlotMembership });
+  latest.current = { models, slotOrder, onReorderSlot, onSetSlotMembership };
 
   useEffect(() => () => press.current?.stop(), []);
 
@@ -226,7 +287,24 @@ export function ModelLevels({
       ?.focus();
   }, [selectedKey]);
   const dragged = drag ? models.find((model) => offeringKey(model) === drag.key) : undefined;
-  const inLevel = (slot: Slot) => models.filter((model) => model.slots.includes(slot));
+  const inLevel = (slot: Slot) =>
+    sortBySlotOrder(
+      models.filter((model) => model.slots.includes(slot)),
+      offeringKey,
+      slotOrder?.[slot],
+    );
+  const moveInLane = (slot: Slot, key: string, delta: -1 | 1) => {
+    if (!onReorderSlot) return;
+    const keys = inLevel(slot).map(offeringKey);
+    const index = keys.indexOf(key);
+    const target = index + delta;
+    if (index < 0 || target < 0 || target >= keys.length) return;
+    const next = [...keys];
+    const [entry] = next.splice(index, 1);
+    if (!entry) return;
+    next.splice(target, 0, entry);
+    onReorderSlot(slot, next);
+  };
   const notInUse = models.filter((model) => model.slots.length === 0);
 
   const apply = (model: SlotModelView, plan: DropPlan) => {
@@ -268,10 +346,18 @@ export function ModelLevels({
     };
     const show = (keepBoth: boolean) => {
       const over = levelAt(state.x, state.y);
+      const reorder =
+        from !== "off" && over === from && latest.current.onReorderSlot
+          ? reorderTargetAt(state.x, state.y, from, key)
+          : null;
       setDrag((current) =>
-        current && current.over === over && current.keepBoth === keepBoth
+        current &&
+        current.over === over &&
+        current.keepBoth === keepBoth &&
+        current.reorder?.targetKey === reorder?.targetKey &&
+        current.reorder?.position === reorder?.position
           ? current
-          : { key, from, over, keepBoth },
+          : { key, from, over, keepBoth, reorder },
       );
     };
     const onMove = (moved: PointerEvent) => {
@@ -311,6 +397,26 @@ export function ModelLevels({
       if (!dropped || state.cancelled) return;
       const model = latest.current.models.find((row) => offeringKey(row) === key);
       const over = levelAt(released.clientX, released.clientY);
+      if (model && from !== "off" && over === from && latest.current.onReorderSlot) {
+        const target = reorderTargetAt(released.clientX, released.clientY, from, key);
+        if (target) {
+          const ordered = sortBySlotOrder(
+            latest.current.models.filter((row) => row.slots.includes(from)),
+            offeringKey,
+            latest.current.slotOrder?.[from],
+          ).map(offeringKey);
+          const without = ordered.filter((entry) => entry !== key);
+          const targetIdx = without.indexOf(target.targetKey);
+          if (targetIdx >= 0) {
+            const insertAt = target.position === "after" ? targetIdx + 1 : targetIdx;
+            without.splice(insertAt, 0, key);
+            if (without.some((entry, idx) => entry !== ordered[idx])) {
+              latest.current.onReorderSlot(from, without);
+            }
+          }
+        }
+        return;
+      }
       const plan = model && over ? dropPlan(model, from, over, released.altKey) : null;
       if (model && plan) apply(model, plan);
     };
@@ -497,12 +603,50 @@ export function ModelLevels({
           </Button>
         </div>
         <div className="fm-models-chips">
-          {rows.map((model) => (
-            <div key={offeringKey(model)} className="fm-models-reasoning-row">
-              {pill(model, slot)}
-              <ReasoningControl model={model} slot={slot} onSave={onSetReasoning} />
-            </div>
-          ))}
+          {rows.map((model, index) => {
+            const rowKey = offeringKey(model);
+            const reorderPos =
+              drag?.from === slot && drag.reorder?.targetKey === rowKey
+                ? drag.reorder.position
+                : undefined;
+            return (
+              <div
+                key={rowKey}
+                className="fm-models-reasoning-row"
+                data-drop-model={rowKey}
+                data-drop-slot={slot}
+                data-reorder-pos={reorderPos}
+              >
+                {onReorderSlot && rows.length > 1 && (
+                  <div className="fm-models-order">
+                    <span className="fm-models-rank" aria-hidden="true">
+                      {useSlotOrder ? `${index + 1}` : ""}
+                    </span>
+                    <button
+                      type="button"
+                      className="fm-models-order-btn"
+                      disabled={index === 0}
+                      aria-label={`Move ${model.label} up in ${levelList([slot])}`}
+                      onClick={() => moveInLane(slot, rowKey, -1)}
+                    >
+                      {orderUpIcon}
+                    </button>
+                    <button
+                      type="button"
+                      className="fm-models-order-btn"
+                      disabled={index === rows.length - 1}
+                      aria-label={`Move ${model.label} down in ${levelList([slot])}`}
+                      onClick={() => moveInLane(slot, rowKey, 1)}
+                    >
+                      {orderDownIcon}
+                    </button>
+                  </div>
+                )}
+                {pill(model, slot)}
+                <ReasoningControl model={model} slot={slot} onSave={onSetReasoning} />
+              </div>
+            );
+          })}
           {rows.length === 0 && !plan && (
             <span className="fm-models-hint">{EMPTY_HINT[slot]()}</span>
           )}

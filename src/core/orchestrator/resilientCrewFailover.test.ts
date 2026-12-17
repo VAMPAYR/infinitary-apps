@@ -10,6 +10,7 @@ import type { Slot } from "@shared/modelSlots";
 import { describe, expect, it, vi } from "vitest";
 import { freshDatabase } from "../../../tests/helpers/database";
 import type { QuotaService } from "../quota/quotaService";
+import { ModelSlots } from "../routing/modelSlots";
 import { Router } from "../routing/router";
 import { DecisionStore } from "../storage/decisionStore";
 import { InboxStore } from "../storage/inboxStore";
@@ -26,7 +27,7 @@ const PLANNER_KEY = `${CUSTOM_PLANNER_PROVIDER}/custom-planner-v1`;
 const MEDIUM_WORKER_KEY = `${CUSTOM_LOCAL_PROVIDER}/local-worker-medium`;
 const SIMPLE_WORKER_KEY = `${CUSTOM_LOCAL_PROVIDER}/local-worker-fast`;
 
-function buildHarness(resilience: FirstmateResilienceSettings) {
+function buildHarness(resilience: Partial<FirstmateResilienceSettings>) {
   const db = freshDatabase();
   const settings = new SettingsStore(db);
   settings.setFirstmateResilience(resilience);
@@ -75,6 +76,15 @@ function buildHarness(resilience: FirstmateResilienceSettings) {
           paceStatus: "on_pace" as const,
           lastsThroughReset: true,
           spendPriority: 85,
+        },
+        {
+          provider: "antigravity",
+          id: "gemini-4-neon",
+          label: "Gemini 4 Neon",
+          effectivePercentRemaining: 25,
+          paceStatus: "ahead" as const,
+          lastsThroughReset: false,
+          spendPriority: -3,
         },
       ],
     }),
@@ -155,7 +165,21 @@ function buildHarness(resilience: FirstmateResilienceSettings) {
   const renewals = { recoverContext } as unknown as CrewRenewals;
   const failover = new ResilientCrewFailover(core, renewals);
 
-  return { db, settings, tasks, inbox, router, failover, requestMove, recoverContext, addMessage, events };
+  return {
+    db,
+    settings,
+    decisions,
+    tasks,
+    inbox,
+    router,
+    failover,
+    requestMove,
+    recoverContext,
+    addMessage,
+    events,
+    slotMap,
+    runtimes,
+  };
 }
 
 function fakeRuntime(id: string, model: { provider: string; id: string }): TaskRuntime {
@@ -589,5 +613,175 @@ describe("ResilientCrewFailover", () => {
       "host",
       expect.stringContaining("Handed"),
     );
+  });
+
+  it("reconciles idle tasks off a removed slot without spawning sessions, queues busy moves, and respects strict mode", async () => {
+    const h = buildHarness({
+      restrictedOnlyOfferings: [PLANNER_KEY, MEDIUM_WORKER_KEY, SIMPLE_WORKER_KEY],
+      restrictedCrewPlanners: [{ provider: CUSTOM_PLANNER_PROVIDER, id: "custom-planner-v1" }],
+      slotOrder: {
+        premium: [],
+        high: ["google-antigravity/gemini-4-neon", "xai/grok-4.7"],
+        medium: ["google-antigravity/gemini-4-neon", "xai/grok-4.7"],
+        low: [],
+      },
+      useSlotOrder: true,
+      strictListedOnly: true,
+    });
+
+    // Remove grok-4.7 from high while keeping it in medium.
+    h.slotMap["xai/grok-4.7"] = ["medium"];
+    // Remove planner from all slots; strict mode must ignore hidden cfgPlanners fallback too.
+    h.slotMap[PLANNER_KEY] = [];
+
+    expect(h.router.holdsAtALevel({ provider: "xai", id: "grok-4.7" }, [], "high")).toBe(false);
+    expect(h.router.holdsAtALevel({ provider: "xai", id: "grok-4.7" }, [], "medium")).toBe(true);
+
+    // Unlisted override_model_id is ignored in strict mode.
+    const prepared = await h.router.prepare();
+    const strictPreview = h.router.preview(
+      "Do high work",
+      { kind: "plan", override_model_id: "anthropic-claude/claude-fable-5-2" },
+      prepared,
+    );
+    expect(strictPreview.reasons.some((r) => r.includes("not listed on the Models board"))).toBe(
+      false,
+    );
+    h.slotMap["anthropic-claude/claude-fable-5-2"] = [];
+    const ignoredPreview = h.router.preview(
+      "Do high work",
+      { kind: "plan", override_model_id: "anthropic-claude/claude-fable-5-2" },
+      prepared,
+    );
+    expect(ignoredPreview.reasons.some((r) => r.includes("not listed on the Models board"))).toBe(
+      true,
+    );
+    expect(ignoredPreview.result.choice).toEqual({
+      provider: "google-antigravity",
+      id: "gemini-4-neon",
+    });
+
+    // Idle high task with no live runtime stuck on grok-4.7 updates atomically without requestMove.
+    const idleTask = h.tasks.create({
+      id: "idle-high",
+      kind: "work",
+      title: "High research",
+      prompt: "Research topic",
+      status: "active",
+      shape: { kind: "plan" },
+    });
+    h.decisions.recordRouting({
+      taskId: idleTask.id,
+      provider: "xai",
+      model: "grok-4.7",
+      bucket: "high",
+      rule: "R2",
+      served: "high",
+      reasons: [],
+    });
+    h.tasks.placement.recordConversation(idleTask.id, {
+      model: { provider: "xai", id: "grok-4.7" },
+    });
+
+    // Busy high task on grok-4.7 queues a level switch via requestMove instead of mutating mid-turn.
+    const busyTask = h.tasks.create({
+      id: "busy-high",
+      kind: "work",
+      title: "Busy research",
+      prompt: "Busy topic",
+      status: "active",
+      shape: { kind: "plan" },
+    });
+    h.decisions.recordRouting({
+      taskId: busyTask.id,
+      provider: "xai",
+      model: "grok-4.7",
+      bucket: "high",
+      rule: "R2",
+      served: "high",
+      reasons: [],
+    });
+    h.tasks.placement.recordConversation(busyTask.id, {
+      model: { provider: "xai", id: "grok-4.7" },
+    });
+    const busyRuntime = fakeRuntime(busyTask.id, { provider: "xai", id: "grok-4.7" });
+    (busyRuntime.turn as { busy: boolean }).busy = true;
+    h.runtimes.set(busyTask.id, busyRuntime);
+
+    // Hidden cfgPlanners entry is skipped because planner was removed from all slots in strict mode.
+    expect(h.failover.pickRestrictedTarget(idleTask, "xai/grok-4.7", "planner")).toBeUndefined();
+
+    h.failover.reconcileActiveTasksForModelSettings({
+      removedKey: "xai/grok-4.7",
+      removedSlot: "high",
+    });
+    await vi.waitFor(() => {
+      expect(h.tasks.get(idleTask.id)?.model).toBe("google-antigravity/gemini-4-neon");
+      expect(h.requestMove).toHaveBeenCalledWith(busyTask.id, { by: "firstmate", level: "high" });
+    });
+    expect(h.requestMove).not.toHaveBeenCalledWith(idleTask.id, expect.anything());
+
+    // Reordering medium moves an idle medium task onto the new #1 model when reorderAffected is true.
+    const medTask = h.tasks.create({
+      id: "idle-med",
+      kind: "work",
+      title: "Medium task",
+      prompt: "Implement feature",
+      status: "active",
+      shape: { kind: "implement", level_ask: "medium" },
+    });
+    h.decisions.recordRouting({
+      taskId: medTask.id,
+      provider: "xai",
+      model: "grok-4.7",
+      bucket: "medium",
+      rule: "R11",
+      served: "medium",
+      reasons: [],
+    });
+    h.tasks.placement.recordConversation(medTask.id, {
+      model: { provider: "xai", id: "grok-4.7" },
+    });
+    h.failover.reconcileActiveTasksForModelSettings({ reorderAffected: true });
+    await vi.waitFor(() => {
+      expect(h.tasks.get(medTask.id)?.model).toBe("google-antigravity/gemini-4-neon");
+    });
+  });
+
+  it("blocks starter-map fallback and skips auto-seeding new arrivals when strictListedOnly is on", () => {
+    const db = freshDatabase();
+    const settings = new SettingsStore(db);
+    let served = [{ provider: "xai", id: "grok-4.7" }];
+    const slots = new ModelSlots({
+      settings,
+      accounts: () => [
+        { accountId: "acct-1", accountLabel: "Personal", providerId: "xai", models: served },
+      ],
+      quotaModels: () => undefined,
+      skipAutoSeed: () => true,
+    });
+    // First-time seed initializes unseen provider.
+    slots.reconcile();
+    expect(slots.slotsOf({ provider: "xai", id: "grok-4.7" })).toEqual(["medium"]);
+
+    // Removing the only slotted model leaves strict routable empty instead of returning starter map.
+    slots.setSlotMembership("xai/grok-4.7", "medium", false);
+    const strictPool = slots.routable(served, { strict: true });
+    expect(strictPool.models).toEqual([]);
+    expect(strictPool.note).toContain("strict mode blocks unlisted fallbacks");
+    expect(slots.view().usingDefaults).toBe(false);
+
+    // A newly arriving starter model on a provider with history is recorded as seen without auto-seeding.
+    served = [
+      { provider: "xai", id: "grok-4.7" },
+      { provider: "anthropic-claude", id: "claude-sonnet-5-5" },
+    ];
+    settings.setModelSlots({
+      version: 1,
+      assignments: {},
+      seen: ["xai/grok-4.7", "anthropic-claude/claude-opus-5-5"],
+    });
+    slots.reconcile();
+    expect(slots.slotsOf({ provider: "anthropic-claude", id: "claude-sonnet-5-5" })).toEqual([]);
   });
 });

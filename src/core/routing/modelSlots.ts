@@ -128,6 +128,8 @@ export type ModelSlotsOptions = {
   canAnnounce?: (accountId: string) => boolean;
   /** The clock an arrival's "new" mark is stamped and aged on. */
   now?: () => number;
+  /** When true, skip auto-seeding new starter-map models on providers that already have history. */
+  skipAutoSeed?: () => boolean;
 };
 
 /**
@@ -181,7 +183,8 @@ export class ModelSlots {
         seen.add(key);
         state.seen.push(key);
         changed = true;
-        const seed = starterSlots(model.provider, model.id);
+        const allowSeed = !hadHistory.has(model.provider) || this.options.skipAutoSeed?.() !== true;
+        const seed = allowSeed ? starterSlots(model.provider, model.id) : [];
         if (seed.length > 0) state.assignments[key] = [...seed];
         if (hadHistory.has(model.provider) && listed.has(key)) {
           notices.push({
@@ -203,9 +206,13 @@ export class ModelSlots {
    * and over the whole pool those rows alone would hide every other
    * subscription from the first mate, such as an OpenRouter key with none.
    */
-  firstmateRoutable(available: PiModelRef[]): ReturnType<ModelSlots["routable"]> {
+  firstmateRoutable(
+    available: PiModelRef[],
+    options?: { strict?: boolean },
+  ): ReturnType<ModelSlots["routable"]> {
     return this.routable(
       available.filter((model) => providerServesRole(model.provider, "firstmate")),
+      options,
     );
   }
 
@@ -216,7 +223,10 @@ export class ModelSlots {
    * are the person's own record, never a rung of the fallback: only models a
    * person placed take turns (INF-3782).
    */
-  routable(available: PiModelRef[]): {
+  routable(
+    available: PiModelRef[],
+    options?: { strict?: boolean },
+  ): {
     models: SlottedRef[];
     note: string;
     placed?: true;
@@ -230,6 +240,14 @@ export class ModelSlots {
         placed: true,
         rung: "placed",
         note: `${assigned.length} of ${available.length} available models have a slot`,
+      };
+    }
+    if (options?.strict === true) {
+      return {
+        models: [],
+        placed: true,
+        rung: "placed",
+        note: "no listed model is available; strict mode blocks unlisted fallbacks",
       };
     }
     const approved = new Set(allStarterKeys());
@@ -597,7 +615,7 @@ export class ModelSlots {
     return {
       models: rows.filter((row) => listed.has(offeringKey(row))),
       byName: rows.filter((row) => !listed.has(offeringKey(row))),
-      usingDefaults: this.assignedInPool().size === 0,
+      usingDefaults: this.assignedInPool().size === 0 && this.options.skipAutoSeed?.() !== true,
     };
   }
 

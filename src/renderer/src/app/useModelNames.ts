@@ -29,9 +29,11 @@ export function useModelNames(): (model: string) => string {
     };
     refresh();
     const offQuota = window.infinitary.quota.onSnapshot(refresh);
+    const offModels = window.infinitary.models.onChanged?.(refresh);
     return () => {
       live = false;
       offQuota();
+      offModels?.();
     };
   }, []);
   return useMemo(() => modelNames(rows), [rows]);

@@ -14,6 +14,7 @@ import { RAIL_CONTENTS_SELECTOR } from "../plugins/railRoom";
 import { useCardUp } from "./LastTurn";
 import { useProjectFocus } from "./projectFocus";
 import { STAGE_LIFT_EASE, STAGE_TOP } from "./stage/entryView";
+import { StageLineup } from "./StageLineup";
 import { cardPresses, clearedByPress } from "./stageCleared";
 import { useShellStore } from "./store";
 
@@ -208,6 +209,7 @@ export const HomeMate = memo(function HomeMate() {
   }, [showCards]);
   return (
     <div style={{ position: "absolute", inset: 0, pointerEvents: "none" }}>
+      <StageLineup hidden={showCards} />
       <div
         ref={frameRef}
         data-character-frame=""

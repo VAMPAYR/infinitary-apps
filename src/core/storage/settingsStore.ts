@@ -1400,7 +1400,7 @@ export class SettingsStore {
     });
   }
 
-  setFirstmateResilience(settings: FirstmateResilienceSettings): void {
+  setFirstmateResilience(settings: Partial<FirstmateResilienceSettings>): void {
     this.set("firstmate-resilience", normalizeFirstmateResilience(settings));
   }
 

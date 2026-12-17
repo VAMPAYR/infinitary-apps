@@ -472,20 +472,43 @@ export class Router {
               (!reader || providerFencesReaders(servedProviderOf(model.provider))),
           )
         : [];
+    const resilience = this.options.settings.getFirstmateResilience();
+    const strict = resilience.strictListedOnly === true;
     // The levels are read from the whole pool, so a model `only` passes over
     // never lets the starter map stand in; `only` then narrows what they hold.
-    const levels = this.options.slots?.routable(pooled);
+    const levels = this.options.slots?.routable(pooled, { strict });
     const routable =
       levels && only ? { ...levels, models: levels.models.filter((model) => only(model)) } : levels;
     const tier = tierFor(shape);
     const modelId = tier.pin;
-    const askPin = modelId ? findNamedOffering(modelId, available) : undefined;
+    const rawAskPin = modelId ? findNamedOffering(modelId, available) : undefined;
+    const isListedOffering = (ref: PiModelRef): boolean => {
+      const key = offeringKey(ref);
+      const served = servedModelKey(ref);
+      if (pins.some((pin) => servedModelKey(pin) === served)) return true;
+      if ((this.options.slots?.slotsOf(ref).length ?? 0) > 0) return true;
+      if (resilience.restrictedOnlyOfferings.includes(key)) return true;
+      const configured = [
+        ...resilience.restrictedModels,
+        ...resilience.restrictedCrewPlanners,
+        ...resilience.restrictedCrewImplementers,
+      ];
+      return configured.some((entry) => offeringKey(entry) === key);
+    };
+    const strictIgnoredPin =
+      rawAskPin && strict && this.options.slots && !isListedOffering(rawAskPin)
+        ? modelId
+        : undefined;
+    const askPin = strictIgnoredPin ? undefined : rawAskPin;
     const useOnOnly = modelId
       ? !askPin && findNamedOffering(modelId, leftOut) !== undefined
       : available.length === 0 && leftOut.length > 0;
     // R0's tier is whichever slot the named model sits in; a model in no
     // slot (off, but still pinnable) leaves the engine's medium default.
-    const bucket = tier.bucket ?? (askPin ? this.slotOf(askPin) : undefined);
+    const fallbackBucket = strictIgnoredPin
+      ? tierFor({ ...shape, override_model_id: undefined }).bucket
+      : undefined;
+    const bucket = tier.bucket ?? (askPin ? this.slotOf(askPin) : fallbackBucket);
     // Taking turns (INF-3782) reads, for each model a person placed that has
     // no allowance row, the newest routing row that chose it.
     const unowned = options.pool?.unowned ? kept(options.pool.unowned) : undefined;
@@ -498,7 +521,6 @@ export class Router {
             (allowanceless(ref) || unownedKeys.has(`${ref.provider}/${ref.id}`)),
         )
       : [];
-    const resilience = this.options.settings.getFirstmateResilience();
     const restrictedOnlyKeys =
       resilience.restrictedOnlyOfferings.length > 0
         ? new Set(resilience.restrictedOnlyOfferings)
@@ -514,6 +536,7 @@ export class Router {
       ...(options.avoidProvider ? { avoidProvider: options.avoidProvider } : {}),
       ...(shape.restricted === true ? { restricted: true } : {}),
       ...(restrictedOnlyKeys ? { restrictedOnlyKeys } : {}),
+      ...(resilience.useSlotOrder ? { slotOrder: resilience.slotOrder } : {}),
       ...(turnTakers.length >= 2
         ? { turns: { lastPicked: this.options.decisions.lastChosenIds(turnTakers) } }
         : {}),
@@ -536,6 +559,7 @@ export class Router {
       tier,
       modelId,
       askPin,
+      strictIgnoredPin,
       without,
       useOnOnly,
       preferMissing: Boolean(shape.review_model && !prefer),
@@ -553,6 +577,7 @@ export class Router {
       tier,
       modelId,
       askPin,
+      strictIgnoredPin,
       without,
       useOnOnly,
       preferMissing,
@@ -587,7 +612,11 @@ export class Router {
     // An unavailable pin leaves routing to the normal ladder and is recorded,
     // so a fallback is diagnosable; Automatic placement reads `named` and
     // never starts such a preview's task (`evaluatePlacement`).
-    if (modelId && !askPin) {
+    if (strictIgnoredPin) {
+      decision.reasons.push(
+        `requested pin ${strictIgnoredPin} is not listed on the Models board; strict mode ignores unlisted models`,
+      );
+    } else if (modelId && !askPin) {
       decision.reasons.push(`requested pin ${modelId} is not available; ignoring it`);
     }
     // The shape and the rule lead the record (S2): what the work was taken
@@ -757,12 +786,28 @@ export class Router {
    * defaults leaving the model out while an account has not said what it
    * serves - so whether the defaults hold it is not known until it is.
    */
-  holdsAtALevel(ref: PiModelRef, available?: readonly PiModelRef[]): boolean | undefined {
+  /** Whether `ref` is currently pinned ("Try first") in Settings -> Intelligence. */
+  isPinned(ref: PiModelRef): boolean {
+    const key = servedModelKey(ref);
+    return this.options.settings.getRoutingSettings().pins.some((pin) => servedModelKey(pin) === key);
+  }
+
+  holdsAtALevel(
+    ref: PiModelRef,
+    available?: readonly PiModelRef[],
+    expectedSlot?: Slot,
+  ): boolean | undefined {
     const key = servedModelKey(ref);
     if (this.options.settings.getRoutingSettings().pins.some((pin) => servedModelKey(pin) === key))
       return true;
     const slots = this.options.slots;
-    if (!slots || slots.slotsOf(ref).length > 0) return true;
+    if (!slots) return true;
+    const resilience = this.options.settings.getFirstmateResilience();
+    const memberSlots = slots.slotsOf(ref);
+    if (resilience.strictListedOnly) {
+      return expectedSlot ? memberSlots.includes(expectedSlot) : memberSlots.length > 0;
+    }
+    if (memberSlots.length > 0) return true;
     const models = [...(available ?? this.options.availableModels())];
     // Nothing read here yet: not known; a pool known to be empty holds it not.
     if (models.length === 0)
@@ -783,15 +828,19 @@ export class Router {
    */
   routingState(): string {
     const available = this.options.availableModels();
+    const resilience = this.options.settings.getFirstmateResilience();
     return JSON.stringify([
       this.options.settings.getRoutingSettings(),
-      this.options.settings.getFirstmateResilience().restrictedOnlyOfferings,
+      resilience.restrictedOnlyOfferings,
+      resilience.slotOrder,
+      resilience.useSlotOrder,
+      resilience.strictListedOnly,
       this.options.poolRead?.() ?? null,
       this.options.slots?.state() ?? null,
       (this.options.quota.latestModels()?.models ?? []).map(
         (model) => `${model.provider}/${model.id}:${model.effectivePercentRemaining === 0}`,
       ),
-      (this.options.slots?.routable(available).models ?? []).map(
+      (this.options.slots?.routable(available, { strict: resilience.strictListedOnly }).models ?? []).map(
         (model) => `${servedModelKey(model)}@${model.slot}`,
       ),
       available.map((model) => servedModelKey(model)),
@@ -825,7 +874,9 @@ export class Router {
     const held = withheld.filter((model) => !pooled.has(`${model.provider}/${model.id}`));
     if (held.length === 0) return undefined;
     const available = [...input.available, ...held.map(({ provider, id }) => ({ provider, id }))];
-    const routable = this.options.slots?.routable(available);
+    const routable = this.options.slots?.routable(available, {
+      strict: this.options.settings.getFirstmateResilience().strictListedOnly,
+    });
     // A withheld account reads no allowance, so its models may have no
     // catalog row - a computer's pool lists only what serves there - and a
     // model with no row is never walked while the catalog lists others: each

@@ -136,6 +136,13 @@ export class CrewTurns {
     this.failover.reconcileNoHeadroomTasks();
   }
 
+  /** Reconcile active local tasks after Intelligence model settings change. */
+  reconcileModelSettings(
+    opts?: { removedKey?: string; removedSlot?: import("@shared/modelSlots").Slot; reorderAffected?: boolean },
+  ): void {
+    this.failover.reconcileActiveTasksForModelSettings(opts);
+  }
+
   /** Execute a direct host-owned restricted handoff when the captain explicitly requests one. */
   tryCaptainRestrictedHandoff(taskId: string, captainWords: string, cardId?: string): boolean {
     return this.failover.tryCaptainRestrictedHandoff(taskId, captainWords, cardId);

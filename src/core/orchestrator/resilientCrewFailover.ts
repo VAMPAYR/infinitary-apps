@@ -2,6 +2,7 @@ import {
   DEFAULT_FIRSTMATE_RESILIENCE,
   type FirstmateResilienceSettings,
   looksLikeCaptainRestrictedHandoff,
+  sortBySlotOrder,
 } from "@shared/firstmateResilience";
 import { offeringKey, parseOfferingKey, type Slot } from "@shared/modelSlots";
 import type { WorkShape } from "@shared/routingPolicy";
@@ -110,25 +111,41 @@ export class ResilientCrewFailover {
   ): string | undefined {
     const settings = this.resilience();
     const board = settings.restrictedOnlyOfferings;
-    const boardHigh = board.filter((key) => {
-      const slots = this.slotsOf(key);
-      return slots.includes("high") || slots.includes("premium");
-    });
-    const boardMedium = board.filter((key) => {
-      const slots = this.slotsOf(key);
-      return slots.includes("medium") && !slots.includes("high") && !slots.includes("premium");
-    });
-    const boardLow = board.filter((key) => {
-      const slots = this.slotsOf(key);
-      return (
-        slots.includes("low") &&
-        !slots.includes("medium") &&
-        !slots.includes("high") &&
-        !slots.includes("premium")
-      );
-    });
-    const cfgPlanners = settings.restrictedCrewPlanners.map((ref) => offeringKey(ref));
-    const cfgImplementers = settings.restrictedCrewImplementers.map((ref) => offeringKey(ref));
+    const order = (keys: string[], slot: Slot) =>
+      settings.useSlotOrder ? sortBySlotOrder(keys, (key) => key, settings.slotOrder[slot]) : keys;
+    const boardHigh = order(
+      board.filter((key) => {
+        const slots = this.slotsOf(key);
+        return slots.includes("high") || slots.includes("premium");
+      }),
+      "high",
+    );
+    const boardMedium = order(
+      board.filter((key) => {
+        const slots = this.slotsOf(key);
+        return slots.includes("medium") && !slots.includes("high") && !slots.includes("premium");
+      }),
+      "medium",
+    );
+    const boardLow = order(
+      board.filter((key) => {
+        const slots = this.slotsOf(key);
+        return (
+          slots.includes("low") &&
+          !slots.includes("medium") &&
+          !slots.includes("high") &&
+          !slots.includes("premium")
+        );
+      }),
+      "low",
+    );
+    const isListed = (key: string) => !settings.strictListedOnly || this.slotsOf(key).length > 0;
+    const cfgPlanners = settings.restrictedCrewPlanners
+      .map((ref) => offeringKey(ref))
+      .filter(isListed);
+    const cfgImplementers = settings.restrictedCrewImplementers
+      .map((ref) => offeringKey(ref))
+      .filter(isListed);
 
     let ordered: string[];
     if (mode === "planner") {
@@ -350,6 +367,153 @@ export class ResilientCrewFailover {
     const currentKey = this.currentModelKey(record, task);
     if (!this.isRestrictedImplementer(record, currentKey)) return false;
     return this.pickEscalationTarget(record, currentKey) !== undefined;
+  }
+
+  /**
+   * Reconcile active local work tasks after Intelligence model settings change:
+   * - Tasks sitting on a model removed from their level (or removed from every
+   *   level in strict mode, or newly marked Restricted-only on normal work) move
+   *   immediately if idle, or queue a turn-boundary switch if busy.
+   * - When `reorderAffected` is true and `useSlotOrder` is enabled, idle
+   *   un-named non-restricted tasks also align to the new top-ranked model in
+   *   their level without interrupting busy turns or spawning idle sessions.
+   */
+  reconcileActiveTasksForModelSettings(
+    opts: { removedKey?: string; removedSlot?: Slot; reorderAffected?: boolean } = {},
+  ): void {
+    if (this.core.disposed() || !this.core.options.router) return;
+    const available = this.core.options.availableModels?.();
+    if (available && available.length === 0) return;
+    for (const record of this.core.options.tasks.listActive()) {
+      if (record.kind !== "work" || record.status !== "active") continue;
+      if (this.inFlight.has(record.id) || this.core.moves.isMoving(record.id)) continue;
+      if (this.core.facts.machineOf(record.id) !== LOCAL_MACHINE_ID) continue;
+      void this.reconcileTaskForModelSettings(record.id, opts);
+    }
+  }
+
+  private async reconcileTaskForModelSettings(
+    taskId: string,
+    opts: { removedKey?: string; removedSlot?: Slot; reorderAffected?: boolean },
+  ): Promise<boolean> {
+    if (this.core.disposed() || this.inFlight.has(taskId) || this.core.moves.isMoving(taskId)) {
+      return false;
+    }
+    const router = this.core.options.router;
+    const record = this.core.options.tasks.get(taskId);
+    if (!router || !record || record.kind !== "work" || record.status !== "active") return false;
+    if (this.core.facts.machineOf(taskId) !== LOCAL_MACHINE_ID) return false;
+    const runtime = this.core.tasks.get(taskId);
+    const currentKey = this.currentModelKey(record, runtime);
+    if (!currentKey) return false;
+    const settings = this.resilience();
+    const served = router.servedChoice(taskId);
+    const parsedCurrent = parseOfferingKey(currentKey);
+    const isPinned = Boolean(
+      parsedCurrent.provider && parsedCurrent.id && router.isPinned?.(parsedCurrent),
+    );
+    const currentSlot: Slot =
+      served?.slot ?? tierFor(this.core.starts.queuedShape(record)).bucket ?? "medium";
+    const isRestricted = record.shape?.restricted === true;
+    const currentSlots = this.slotsOf(currentKey);
+    const isRestrictedOnlyModel = settings.restrictedOnlyOfferings.includes(currentKey);
+    const removedFromBoard = settings.strictListedOnly && currentSlots.length === 0 && !isPinned;
+    const removedFromSlot =
+      settings.strictListedOnly &&
+      !served?.named &&
+      !currentSlots.includes(currentSlot) &&
+      !isPinned;
+    const explicitRemoval =
+      opts.removedKey === currentKey &&
+      (!opts.removedSlot || opts.removedSlot === currentSlot) &&
+      (!served?.named || currentSlots.length === 0) &&
+      !isPinned;
+    const restrictedMismatch = !isRestricted && isRestrictedOnlyModel;
+    const disallowed = removedFromBoard || removedFromSlot || explicitRemoval || restrictedMismatch;
+    const outOfOrder =
+      opts.reorderAffected === true &&
+      !served?.named &&
+      !isRestricted &&
+      !isPinned &&
+      !runtime?.turn.busy;
+    if (!disallowed && !outOfOrder) return false;
+
+    this.inFlight.add(taskId);
+    try {
+      const images = briefCarriesPictures(
+        this.core.options.tasks,
+        taskId,
+        record.shape ?? undefined,
+      );
+      const prepared = await router.prepare({ images });
+      const recordNow = this.core.options.tasks.get(taskId);
+      if (!recordNow || recordNow.kind !== "work" || recordNow.status !== "active") return false;
+      const runtimeNow = this.core.tasks.get(taskId);
+      const { override_model_id: _pin, ...baseShape } = this.core.starts.queuedShape(recordNow);
+      const nextShape: WorkShape = {
+        ...baseShape,
+        ...(currentSlot === "premium"
+          ? { premium_ask: true, level_ask: undefined }
+          : { premium_ask: undefined, level_ask: currentSlot }),
+        ...(isRestricted ? { restricted: true } : {}),
+      };
+      const preview = router.preview(recordNow.prompt, nextShape, { ...prepared, taskId });
+      const choice = preview.result.choice;
+      if (!choice) return false;
+      const targetKey = offeringKey(choice);
+      if (targetKey === currentKey) return false;
+
+      if (runtimeNow?.turn.busy) {
+        if (!disallowed) return false;
+        if (recordNow.shape?.model_switch?.to === targetKey) return false;
+        const moved = await this.core.moves.requestMove(taskId, {
+          by: "firstmate",
+          level: currentSlot,
+        });
+        return moved.ok;
+      }
+
+      if (runtimeNow) {
+        const moved = await this.core.moves.requestMove(taskId, {
+          by: "firstmate",
+          level: currentSlot,
+        });
+        return moved.ok;
+      }
+
+      const fromLabel =
+        parsedCurrent.provider && parsedCurrent.id
+          ? this.core.turns.modelName(parsedCurrent)
+          : currentKey;
+      const toLabel = this.core.turns.modelName(choice);
+      const reasonText = disallowed
+        ? `Updated ${recordNow.key || recordNow.id} from ${fromLabel} to ${toLabel} because ${fromLabel} is no longer active for ${currentSlot} work.`
+        : `Updated ${recordNow.key || recordNow.id} from ${fromLabel} to ${toLabel} to match the updated ${currentSlot} model order.`;
+      this.core.options.tasks.atomic(
+        () => {
+          router.commit(taskId, preview);
+          this.core.options.tasks.placement.recordMove(taskId, {
+            model: choice,
+            accountId: preview.accountId ?? null,
+            actor: "host",
+            text: reasonText,
+            data: { moved: { from: currentKey, to: targetKey } },
+            choice: {
+              override_model_id: undefined,
+              premium_ask: currentSlot === "premium" ? true : undefined,
+              level_ask: currentSlot === "premium" ? undefined : currentSlot,
+            },
+          });
+        },
+        () => {},
+      );
+      return true;
+    } catch (caught) {
+      console.warn("[crew] model-settings task reconciliation failed:", caught);
+      return false;
+    } finally {
+      this.inFlight.delete(taskId);
+    }
   }
 
   /**

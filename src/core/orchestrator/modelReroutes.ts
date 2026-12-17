@@ -1,6 +1,6 @@
 import { isCustomApiProvider } from "@shared/customApi";
 import { englishOf, type Said, said } from "@shared/i18n/said";
-import { offeringKey } from "@shared/modelSlots";
+import { offeringKey, type Slot } from "@shared/modelSlots";
 import type { PlacementWait } from "@shared/placement";
 import { levelDefaultReasoning } from "@shared/routingPolicy";
 import type { ComputerPool, ServedPool } from "../routing/computerPool";
@@ -159,14 +159,14 @@ export class ModelReroutes {
    */
   private reopensOn(
     taskId: string,
-  ): { model: { provider: string; id: string }; named: boolean } | undefined {
+  ): { model: { provider: string; id: string }; named: boolean; slot?: Slot } | undefined {
     const record = this.options.tasks.get(taskId);
     const kept = record ? keptOn({ options: this.options }, record) : undefined;
     const routed = this.options.router?.servedChoice(taskId);
     if (!kept) return routed;
     // A model the captain named stays named while the kept level is on it.
     const named = routed?.named === true && offeringKey(routed.model) === offeringKey(kept.model);
-    return { model: kept.model, named };
+    return { model: kept.model, named, ...(routed?.slot ? { slot: routed.slot } : {}) };
   }
 
   /**
@@ -185,7 +185,7 @@ export class ModelReroutes {
       !!routed &&
       !routed.named &&
       // A pool known to be empty: only a pin or a level holds it.
-      router.holdsAtALevel(routed.model, []) !== true;
+      router.holdsAtALevel(routed.model, [], routed.slot) !== true;
     if (!may) {
       this.modelWaits.delete(taskId);
       this.failedOpens.delete(taskId);
@@ -208,7 +208,7 @@ export class ModelReroutes {
     if (!local && !pool) return true;
     const routed = this.reopensOn(taskId);
     if (!routed || routed.named) return true;
-    const kept = router.holdsAtALevel(routed.model, pool?.available) === true;
+    const kept = router.holdsAtALevel(routed.model, pool?.available, routed.slot) === true;
     if (!kept) this.host.refuseOpened(taskId, machine);
     return kept;
   }
@@ -269,7 +269,9 @@ export class ModelReroutes {
       // The newest model named and served - at the start or by a move - is kept.
       if (routed.named) return undefined;
       // Undefined: what this Mac's accounts serve is not read yet.
-      return router.holdsAtALevel(routed.model, on?.available) === false ? routed.model : undefined;
+      return router.holdsAtALevel(routed.model, on?.available, routed.slot) === false
+        ? routed.model
+        : undefined;
     };
     const asked = left(this.options.tasks.get(taskId));
     if (!asked) {
@@ -277,7 +279,7 @@ export class ModelReroutes {
       // until this Mac's accounts said what they serve: nothing opens on it
       // meanwhile, and the lane holds, saying nothing, until they have.
       const routed = this.reopensOn(taskId);
-      if (routed && router.holdsAtALevel(routed.model, pool?.available) === undefined) {
+      if (routed && router.holdsAtALevel(routed.model, pool?.available, routed.slot) === undefined) {
         this.modelWaits.set(taskId, this.modelsNow(taskId, machine));
         this.waitCauses.set(taskId, "unread");
         return "wait";

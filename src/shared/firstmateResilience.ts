@@ -1,7 +1,23 @@
 import { z } from "zod";
 import { isProviderSafetyRefusal } from "./authFailure";
-import { offeringKey } from "./modelSlots";
+import { offeringKey, SLOTS, type Slot } from "./modelSlots";
 import { type PiModelRefView, piModelRefViewSchema } from "./quota";
+
+export const slotOrderSchema = z.object({
+  premium: z.array(z.string().min(1)).default([]),
+  high: z.array(z.string().min(1)).default([]),
+  medium: z.array(z.string().min(1)).default([]),
+  low: z.array(z.string().min(1)).default([]),
+});
+
+export type SlotOrder = z.infer<typeof slotOrderSchema>;
+
+export const EMPTY_SLOT_ORDER: SlotOrder = {
+  premium: [],
+  high: [],
+  medium: [],
+  low: [],
+};
 
 /**
  * Optional resilience and restricted-task routing settings:
@@ -18,6 +34,13 @@ import { type PiModelRefView, piModelRefViewSchema } from "./quota";
  * - Optional ordered fallback planner/implementer lists (`restrictedCrewPlanners`,
  *   `restrictedCrewImplementers`) for restricted tasks when none are placed on the
  *   board or when escalating off a stuck implementer.
+ * - `slotOrder`: ordered offering keys (`provider/id`) per difficulty lane.
+ * - `useSlotOrder`: when true, routing tries serveable models in each lane in
+ *   `slotOrder` order (skipping exhausted or unavailable ones) instead of
+ *   reordering by quota band and spend priority.
+ * - `strictListedOnly`: when true, routing never falls back to unlisted starter
+ *   or signed-in models, skips auto-seeding new starter models on already-seen
+ *   providers, and moves active tasks off removed levels.
  * - `autoSameLevelFailover`: automatically moves active crewmates on `no_headroom`
  *   to another available non-restricted provider on the same difficulty level.
  * - `autoReturnToPrimary`: returns First Mate to the saved primary model at an idle
@@ -29,6 +52,9 @@ export const firstmateResilienceSettingsSchema = z.object({
   restrictedOnlyOfferings: z.array(z.string().min(1)).default([]),
   restrictedCrewPlanners: z.array(piModelRefViewSchema).default([]),
   restrictedCrewImplementers: z.array(piModelRefViewSchema).default([]),
+  slotOrder: slotOrderSchema.default(() => ({ ...EMPTY_SLOT_ORDER })),
+  useSlotOrder: z.boolean().default(false),
+  strictListedOnly: z.boolean().default(false),
   autoSameLevelFailover: z.boolean().default(true),
   autoReturnToPrimary: z.boolean().default(true),
   restrictedImplementerFreshRetries: z.number().int().min(0).max(5).default(1),
@@ -42,6 +68,9 @@ export const DEFAULT_FIRSTMATE_RESILIENCE: FirstmateResilienceSettings = {
   restrictedOnlyOfferings: [],
   restrictedCrewPlanners: [],
   restrictedCrewImplementers: [],
+  slotOrder: { premium: [], high: [], medium: [], low: [] },
+  useSlotOrder: false,
+  strictListedOnly: false,
   autoSameLevelFailover: true,
   autoReturnToPrimary: true,
   restrictedImplementerFreshRetries: 1,
@@ -63,6 +92,75 @@ export function dedupeModelRefs(refs: readonly PiModelRefView[]): PiModelRefView
   return out;
 }
 
+/** Deduplicate per-slot offering keys while preserving priority order. */
+export function normalizeSlotOrder(
+  raw: Partial<Record<Slot, readonly string[]>> | undefined,
+): SlotOrder {
+  const dedupe = (items: readonly string[] | undefined): string[] =>
+    items ? [...new Set(items.map((key) => key.trim()).filter(Boolean))] : [];
+  return {
+    premium: dedupe(raw?.premium),
+    high: dedupe(raw?.high),
+    medium: dedupe(raw?.medium),
+    low: dedupe(raw?.low),
+  };
+}
+
+/**
+ * Sort items sharing a difficulty lane by the saved `slotOrder[slot]`, leaving
+ * items absent from the saved list after ordered items in their existing order.
+ */
+export function sortBySlotOrder<T>(
+  items: readonly T[],
+  keyOf: (item: T) => string,
+  order: readonly string[] | undefined,
+): T[] {
+  if (!order || order.length === 0) return [...items];
+  const rank = new Map<string, number>();
+  for (let i = 0; i < order.length; i++) {
+    const key = order[i];
+    if (key && !rank.has(key)) rank.set(key, i);
+  }
+  return items
+    .map((item, index) => ({ item, index, pos: rank.get(keyOf(item)) }))
+    .sort((a, b) => {
+      if (a.pos !== undefined && b.pos !== undefined) return a.pos - b.pos;
+      if (a.pos !== undefined) return -1;
+      if (b.pos !== undefined) return 1;
+      return a.index - b.index;
+    })
+    .map((entry) => entry.item);
+}
+
+/** Keep `slotOrder[slot]` aligned when a model joins or leaves a lane. */
+export function syncSlotOrderMembership(
+  current: SlotOrder,
+  key: string,
+  slot: Slot,
+  on: boolean,
+): SlotOrder | undefined {
+  const list = current[slot] ?? [];
+  if (on) {
+    if (list.length === 0 || list.includes(key)) return undefined;
+    return { ...current, [slot]: [...list, key] };
+  }
+  if (!list.includes(key)) return undefined;
+  return { ...current, [slot]: list.filter((entry) => entry !== key) };
+}
+
+/** Build a complete per-slot order snapshot preserving any existing saved order. */
+export function snapshotSlotOrder(
+  models: readonly { provider: string; id: string; slots: readonly Slot[] }[],
+  existing: SlotOrder | undefined,
+): SlotOrder {
+  const next: SlotOrder = { premium: [], high: [], medium: [], low: [] };
+  for (const slot of SLOTS) {
+    const members = models.filter((model) => model.slots.includes(slot));
+    next[slot] = sortBySlotOrder(members, offeringKey, existing?.[slot]).map(offeringKey);
+  }
+  return next;
+}
+
 /** Normalize persisted resilience settings: deduplicate lists and enforce safe bounds. */
 export function normalizeFirstmateResilience(
   raw: Partial<FirstmateResilienceSettings> | undefined,
@@ -77,6 +175,9 @@ export function normalizeFirstmateResilience(
     ],
     restrictedCrewPlanners: dedupeModelRefs(base.restrictedCrewPlanners),
     restrictedCrewImplementers: dedupeModelRefs(base.restrictedCrewImplementers),
+    slotOrder: normalizeSlotOrder(base.slotOrder),
+    useSlotOrder: base.useSlotOrder,
+    strictListedOnly: base.strictListedOnly,
     autoSameLevelFailover: base.autoSameLevelFailover,
     autoReturnToPrimary: base.autoReturnToPrimary,
     restrictedImplementerFreshRetries: Math.min(

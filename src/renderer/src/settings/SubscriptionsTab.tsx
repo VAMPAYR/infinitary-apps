@@ -3,9 +3,10 @@ import { readerSheetAccount } from "@shared/allowanceReader";
 import {
   DEFAULT_FIRSTMATE_RESILIENCE,
   type FirstmateResilienceSettings,
+  snapshotSlotOrder,
 } from "@shared/firstmateResilience";
 import * as m from "@shared/i18n/messages.generated";
-import { offeringKey, type SlotModelView } from "@shared/modelSlots";
+import { offeringKey, type Slot, type SlotModelView } from "@shared/modelSlots";
 import type { AuthNotice, AuthPromptView, ProviderView } from "@shared/providers";
 import { catalogEntry, isOneActiveProvider } from "@shared/providers";
 import type {
@@ -390,6 +391,29 @@ export function SubscriptionsTab() {
       ? base.restrictedOnlyOfferings.filter((entry) => entry !== key)
       : [...base.restrictedOnlyOfferings, key];
     saveResilience({ ...base, restrictedOnlyOfferings: nextKeys });
+  };
+
+  const reorderSlot = (slot: Slot, keys: string[]) => {
+    const base = resilience ?? DEFAULT_FIRSTMATE_RESILIENCE;
+    const snapped = snapshotSlotOrder(slots?.models ?? [], base.slotOrder);
+    saveResilience({
+      ...base,
+      slotOrder: { ...snapped, [slot]: keys },
+      useSlotOrder: true,
+    });
+  };
+
+  const toggleUseSlotOrder = (on: boolean) => {
+    const base = resilience ?? DEFAULT_FIRSTMATE_RESILIENCE;
+    const slotOrder = on
+      ? snapshotSlotOrder(slots?.models ?? [], base.slotOrder)
+      : base.slotOrder;
+    saveResilience({ ...base, slotOrder, useSlotOrder: on });
+  };
+
+  const toggleStrictListedOnly = (on: boolean) => {
+    const base = resilience ?? DEFAULT_FIRSTMATE_RESILIENCE;
+    saveResilience({ ...base, strictListedOnly: on });
   };
 
   const clearAuthFlow = useCallback((providerId: string) => {
@@ -880,6 +904,12 @@ export function SubscriptionsTab() {
                 routingError={routingSave.error}
                 isRestrictedOnly={isRestrictedOnly}
                 onToggleRestrictedOnly={toggleRestrictedOnly}
+                slotOrder={resilience?.slotOrder}
+                useSlotOrder={resilience?.useSlotOrder}
+                strictListedOnly={resilience?.strictListedOnly}
+                onReorderSlot={reorderSlot}
+                onToggleUseSlotOrder={toggleUseSlotOrder}
+                onToggleStrictListedOnly={toggleStrictListedOnly}
                 onSetSlotMembership={(key, slot, on) =>
                   slotSave.save(() => window.infinitary.models.setSlotMembership(key, slot, on))
                 }

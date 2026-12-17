@@ -6,7 +6,11 @@ import { isCustomApiProvider } from "@shared/customApi";
 import { computerPresenceOf } from "@shared/devices";
 import { settingFrom } from "@shared/envSettings";
 import { isFeedbackRequest } from "@shared/feedback";
-import { normalizeFirstmateResilience } from "@shared/firstmateResilience";
+import {
+  EMPTY_SLOT_ORDER,
+  normalizeFirstmateResilience,
+  syncSlotOrderMembership,
+} from "@shared/firstmateResilience";
 import { forgeOf } from "@shared/forge";
 import {
   type CoreInvokeChannel,
@@ -1100,8 +1104,14 @@ export function createCoreDispatcher(options: CoreDispatcherOptions): CoreDispat
     "inf:settings:routing:get": () => services.settings.getRoutingSettings(),
 
     "inf:settings:routing:set": (settings) => {
+      const previousPins = services.settings.getRoutingSettings().pins;
       services.settings.setRoutingSettings(settings);
-      return services.settings.getRoutingSettings();
+      const saved = services.settings.getRoutingSettings();
+      if (JSON.stringify(previousPins) !== JSON.stringify(saved.pins)) {
+        services.supervisor?.reconcileModelSettings?.({ reorderAffected: true });
+        emit("inf:models:changed", { ok: true });
+      }
+      return saved;
     },
 
     ...appearanceHandlers(services),
@@ -1207,10 +1217,22 @@ export function createCoreDispatcher(options: CoreDispatcherOptions): CoreDispat
           throw new Error(`${name} cannot run your first mate.`);
         }
       }
+      const previous = services.settings.getFirstmateResilience();
       services.settings.setFirstmateResilience(next);
       services.firstmate.onResilienceSettingsChanged();
       if (next.autoSameLevelFailover) {
         services.supervisor.reconcileCutOffs();
+      }
+      const orderChanged =
+        next.useSlotOrder &&
+        (!previous.useSlotOrder ||
+          JSON.stringify(next.slotOrder) !== JSON.stringify(previous.slotOrder));
+      const restrictedChanged =
+        next.strictListedOnly !== previous.strictListedOnly ||
+        JSON.stringify(next.restrictedOnlyOfferings) !==
+          JSON.stringify(previous.restrictedOnlyOfferings);
+      if (orderChanged || restrictedChanged) {
+        services.supervisor?.reconcileModelSettings?.({ reorderAffected: orderChanged });
       }
       emit("inf:models:changed", { ok: true });
       return services.settings.getFirstmateResilience();
@@ -1258,6 +1280,19 @@ export function createCoreDispatcher(options: CoreDispatcherOptions): CoreDispat
       )
         throw new Error("Check and enable this custom model before assigning it to crew.");
       services.slots.setSlotMembership(key, slot, on);
+      const currentResilience = services.settings.getFirstmateResilience?.();
+      if (currentResilience) {
+        const syncedOrder = syncSlotOrderMembership(currentResilience.slotOrder, key, slot, on);
+        if (syncedOrder) {
+          services.settings.setFirstmateResilience({
+            ...currentResilience,
+            slotOrder: syncedOrder,
+          });
+        }
+      }
+      services.supervisor?.reconcileModelSettings?.(
+        on ? {} : { removedKey: key, removedSlot: slot },
+      );
       emit("inf:models:changed", { ok: true });
       return services.slots.view();
     },
@@ -1276,6 +1311,14 @@ export function createCoreDispatcher(options: CoreDispatcherOptions): CoreDispat
 
     "inf:models:slots:reset": (...args) => {
       services.slots.reset(args[0]);
+      const currentResilience = services.settings.getFirstmateResilience?.();
+      if (currentResilience) {
+        services.settings.setFirstmateResilience({
+          ...currentResilience,
+          slotOrder: { ...EMPTY_SLOT_ORDER },
+        });
+      }
+      services.supervisor?.reconcileModelSettings?.({ reorderAffected: true });
       emit("inf:models:changed", { ok: true });
       return services.slots.view();
     },

@@ -1,4 +1,5 @@
 import type { CrewSpeed } from "@shared/crewSpeed";
+import type { SlotOrder } from "@shared/firstmateResilience";
 import type { DecisionModelId, DecisionsSettings, DecisionsView } from "@shared/decisions";
 import {
   DECISION_MODEL_CATALOG,
@@ -15,7 +16,7 @@ import { SLOTS } from "@shared/modelSlots";
 import type { RoutingSettings } from "@shared/quota";
 import { allowanceProviderOf, restoredPins, servedModelKey } from "@shared/quota";
 import { useEffect, useRef, useState } from "react";
-import { Button } from "../design";
+import { Button, Switch } from "../design";
 import { DecisionsGroup } from "./DecisionsGroup";
 import { LiveVoiceGroup } from "./LiveVoiceGroup";
 import { ModelLevels } from "./ModelLevels";
@@ -84,6 +85,12 @@ export function ModelsSection({
   onSetDecisionUse,
   isRestrictedOnly,
   onToggleRestrictedOnly,
+  slotOrder,
+  useSlotOrder,
+  strictListedOnly,
+  onReorderSlot,
+  onToggleUseSlotOrder,
+  onToggleStrictListedOnly,
 }: {
   saving?: boolean;
   slots: ModelSlotsView | null;
@@ -114,6 +121,12 @@ export function ModelsSection({
   onSetDecisionUse: (request: DecisionUseRequest) => void;
   isRestrictedOnly?: (model: SlotModelView) => boolean;
   onToggleRestrictedOnly?: (model: SlotModelView) => void;
+  slotOrder?: SlotOrder | undefined;
+  useSlotOrder?: boolean | undefined;
+  strictListedOnly?: boolean | undefined;
+  onReorderSlot?: ((slot: Slot, keys: string[]) => void) | undefined;
+  onToggleUseSlotOrder?: ((on: boolean) => void) | undefined;
+  onToggleStrictListedOnly?: ((on: boolean) => void) | undefined;
 }) {
   const models = slots?.models ?? [];
   const byName = slots?.byName ?? [];
@@ -237,6 +250,44 @@ export function ModelsSection({
             padding: "0 18px 16px",
           }}
         >
+          {(onToggleUseSlotOrder || onToggleStrictListedOnly) && (
+            <div className="fm-models-controls" data-models-routing-controls="">
+              {onToggleUseSlotOrder && (
+                <div className="fm-models-control-row">
+                  <div>
+                    <span>Follow listed order</span>
+                    <span>
+                      Try models top to bottom inside each level, skipping spent or unavailable
+                      ones. Drag or use the arrows to reorder.
+                    </span>
+                  </div>
+                  <Switch
+                    checked={useSlotOrder === true}
+                    disabled={saving}
+                    aria-label="Follow listed order"
+                    onChange={onToggleUseSlotOrder}
+                  />
+                </div>
+              )}
+              {onToggleStrictListedOnly && (
+                <div className="fm-models-control-row">
+                  <div>
+                    <span>Only use listed models</span>
+                    <span>
+                      Block fallbacks to unlisted starter models, skip auto-adding new ones, and
+                      move active tasks off removed levels.
+                    </span>
+                  </div>
+                  <Switch
+                    checked={strictListedOnly === true}
+                    disabled={saving}
+                    aria-label="Only use listed models"
+                    onChange={onToggleStrictListedOnly}
+                  />
+                </div>
+              )}
+            </div>
+          )}
           <ModelLevels
             models={models}
             byName={byName}
@@ -245,6 +296,9 @@ export function ModelsSection({
             onTogglePin={togglePin}
             isRestrictedOnly={isRestrictedOnly}
             onToggleRestrictedOnly={onToggleRestrictedOnly}
+            slotOrder={slotOrder}
+            useSlotOrder={useSlotOrder}
+            onReorderSlot={onReorderSlot}
             onSetSlotMembership={onSetSlotMembership}
             onSetReasoning={onSetReasoning}
             onSetSpeed={onSetSpeed}

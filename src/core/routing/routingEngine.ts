@@ -153,6 +153,12 @@ export type RoutingInput = {
    * skipped automatically for ordinary tasks and prioritized for restricted tasks.
    */
   restrictedOnlyKeys?: ReadonlySet<string>;
+  /**
+   * Optional explicit top-to-bottom priority order of offering keys (`provider/id`)
+   * per difficulty lane. When present for the candidate slot, serveable models in
+   * the list win strictly in order before band/spend-priority ranking.
+   */
+  slotOrder?: Partial<Record<Slot, readonly string[]>>;
 };
 
 export type RoutingDecision = {
@@ -709,10 +715,31 @@ export function route(input: RoutingInput): RoutingDecision {
       : roomy.length > 0
         ? roomy
         : slotPool;
-    const ranked = [...pool].sort((a, b) => compareBandRank(a.model, b.model));
+    const laneOrder = input.slotOrder?.[candidateSlot];
+    const orderRank = new Map<string, number>();
+    if (laneOrder && laneOrder.length > 0) {
+      for (let i = 0; i < laneOrder.length; i++) {
+        const key = laneOrder[i];
+        if (key && !orderRank.has(key)) orderRank.set(key, i);
+      }
+    }
+    const rankOf = (entry: (typeof pool)[number]): number | undefined =>
+      orderRank.get(`${entry.ref.provider}/${entry.ref.id}`);
+    const ranked = [...pool].sort((a, b) => {
+      if (orderRank.size > 0) {
+        const ra = rankOf(a);
+        const rb = rankOf(b);
+        if (ra !== undefined && rb !== undefined) return ra - rb;
+        if (ra !== undefined) return -1;
+        if (rb !== undefined) return 1;
+      }
+      return compareBandRank(a.model, b.model);
+    });
     let chosen = ranked[0] as (typeof ranked)[number];
+    const manualRank = rankOf(chosen);
     // Recency overrides only inside the leader's band, so a newer id never
-    // brings back a model in a lower band.
+    // brings back a model in a lower band. Explicit listed order disables
+    // same-line recency so the user's #1 stays #1 while serveable.
     const band = bandOf(chosen.model);
     const highest = ranked.reduce(
       (best, entry) =>
@@ -723,22 +750,25 @@ export function route(input: RoutingInput): RoutingDecision {
       chosen,
     );
     let recencyOverride = false;
-    for (const entry of ranked) {
-      if (bandOf(entry.model) !== band) continue;
-      if (newerId(entry.model.id, chosen.model.id) === true) {
-        chosen = entry;
-        recencyOverride = true;
+    if (manualRank === undefined) {
+      for (const entry of ranked) {
+        if (bandOf(entry.model) !== band) continue;
+        if (newerId(entry.model.id, chosen.model.id) === true) {
+          chosen = entry;
+          recencyOverride = true;
+        }
       }
     }
     // Taking turns (INF-3782): when the leader is a model no allowance is
     // read for, it and every other such model in the pool tie - nothing
     // ranks them - so the one picked least recently goes, never-picked
     // first in list order. A model with a newer id of its line among them
-    // sits out, as same-line recency says.
+    // sits out, as same-line recency says. Explicit listed order skips
+    // rotation so the top listed model keeps taking work until unavailable.
     const turnLines: string[] = [];
     let turnTakers: typeof ranked = [];
     const turns = input.turns;
-    if (turns && chosen.turnTaker) {
+    if (manualRank === undefined && turns && chosen.turnTaker) {
       const tied = ranked.filter((entry) => entry.turnTaker);
       const takers = tied.filter(
         (entry) => !tied.some((other) => newerId(other.model.id, entry.model.id) === true),
@@ -801,25 +831,33 @@ export function route(input: RoutingInput): RoutingDecision {
         : [...inSlot]
             .sort((a, b) => compareBandRank(a.model, b.model))
             .find((entry) => entry !== chosen));
-    const decidedBy: DecidedBy = recencyOverride
-      ? "recency"
-      : turnTakers.length > 0
-        ? "runway-order"
-        : !runnerUp
+    const decidedBy: DecidedBy =
+      manualRank !== undefined
+        ? !runnerUp
           ? "only-candidate"
-          : bandOf(runnerUp.model) !== band
-            ? "band"
+          : "runway-order"
+        : recencyOverride
+          ? "recency"
+          : turnTakers.length > 0
+            ? "runway-order"
+            : !runnerUp
+              ? "only-candidate"
+              : bandOf(runnerUp.model) !== band
+                ? "band"
+                : typeof chosen.model.spendPriority === "number"
+                  ? "spend-priority"
+                  : "runway-order";
+    const pickedBy =
+      manualRank !== undefined
+        ? `listed order (#${manualRank + 1} in ${candidateSlot})`
+        : recencyOverride
+          ? "same-line recency over spend priority"
+          : turnTakers.length > 0
+            ? "taking turns, the least recently picked"
             : typeof chosen.model.spendPriority === "number"
-              ? "spend-priority"
-              : "runway-order";
-    const pickedBy = recencyOverride
-      ? "same-line recency over spend priority"
-      : turnTakers.length > 0
-        ? "taking turns, the least recently picked"
-        : typeof chosen.model.spendPriority === "number"
-          ? `spend priority ${chosen.model.spendPriority.toFixed(2)}`
-          : "runway order";
-    if (highest !== ranked[0] && bandOf(highest.model) !== band) {
+              ? `spend priority ${chosen.model.spendPriority.toFixed(2)}`
+              : "runway order";
+    if (manualRank === undefined && highest !== ranked[0] && bandOf(highest.model) !== band) {
       reasons.push(
         `${highest.model.provider}/${highest.model.id} has a higher spend priority but ${BAND_WORDS[bandOf(highest.model)]}`,
       );

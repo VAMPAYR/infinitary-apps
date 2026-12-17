@@ -1,3 +1,4 @@
+import { sortBySlotOrder } from "@shared/firstmateResilience";
 import { catalogEntry, isOfferedProvider, providerServesRole } from "@shared/providers";
 import { PREMIUM_SLOT, type Slot, servedModelKey, servedProviderOf } from "@shared/quota";
 import { allowanceSpent } from "@shared/quotaSignals";
@@ -192,22 +193,40 @@ function deriveFrom(
     const reading = catalog.find((entry) => servedModelKey(entry) === servedModelKey(model));
     return !(reading && allowanceSpent(reading));
   });
+  const resilience = options.settings.getFirstmateResilience?.();
+  const restrictedOnly = new Set(resilience?.restrictedOnlyOfferings ?? []);
+  const strict = resilience?.strictListedOnly === true;
+  const useOrder = resilience?.useSlotOrder === true;
+  const isRestricted = (model: ModelRef) => restrictedOnly.has(`${model.provider}/${model.id}`);
   // Unknown counts as reading pictures, the rule routing uses for a model
   // whose description is not loaded.
   const reads = (model: ModelRef) => options.readsPictures?.(model) !== false;
   for (const bucket of ["high", "medium", "premium", "low"] as const) {
     const inSlot: ModelRef[] = [];
+    const seen = new Set<string>();
+    const pushIfNew = (ref: ModelRef) => {
+      const key = `${ref.provider}/${ref.id}`;
+      if (seen.has(key) || isRestricted(ref)) return;
+      seen.add(key);
+      inSlot.push(ref);
+    };
     for (const model of catalog) {
       const provider = servedProviderOf(model.provider);
       if (!availableKeys.has(servedModelKey(model))) continue;
       if (allowanceSpent(model)) continue;
-      if (slotsOf(options, { provider, id: model.id }).includes(bucket)) {
-        inSlot.push({ provider, id: model.id });
-      }
+      const ref = { provider, id: model.id };
+      if (slotsOf(options, ref).includes(bucket)) pushIfNew(ref);
     }
-    inSlot.push(...pool.filter((entry) => slotsOf(options, entry).includes(bucket)));
-    const model = inSlot.find(reads) ?? inSlot[0];
+    for (const entry of pool) {
+      if (slotsOf(options, entry).includes(bucket)) pushIfNew(entry);
+    }
+    const ordered = useOrder
+      ? sortBySlotOrder(inSlot, (ref) => `${ref.provider}/${ref.id}`, resilience?.slotOrder[bucket])
+      : inSlot;
+    const model = ordered.find(reads) ?? ordered[0];
     if (model) return model;
   }
-  return pool.find(reads) ?? pool[0];
+  if (strict) return undefined;
+  const normalPool = pool.filter((entry) => !isRestricted(entry));
+  return normalPool.find(reads) ?? normalPool[0];
 }

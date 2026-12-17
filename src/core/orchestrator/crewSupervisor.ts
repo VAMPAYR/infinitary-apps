@@ -954,6 +954,14 @@ export class CrewSupervisor {
     this.placement.reconcileStartChecks();
     this.ladder.checkCutOffs();
     this.turns.reconcileNoHeadroomTasks();
+    this.turns.reconcileModelSettings();
+  }
+
+  /** Reconcile active local tasks after Intelligence slot, order, or strict-mode edits. */
+  reconcileModelSettings(
+    opts?: { removedKey?: string; removedSlot?: import("@shared/modelSlots").Slot; reorderAffected?: boolean },
+  ): void {
+    this.turns.reconcileModelSettings(opts);
   }
 
   /**

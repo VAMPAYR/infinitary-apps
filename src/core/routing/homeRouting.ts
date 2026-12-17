@@ -193,6 +193,7 @@ export function startHomeRouting(options: {
       return served.read(accountId) !== undefined;
     },
     now: ticker.now,
+    skipAutoSeed: () => settings.getFirstmateResilience().strictListedOnly,
   });
   // The served starter list moves the starting levels with no release
   // (docs/model-lists.md, "The served starter list"): asked at start, then
@@ -211,8 +212,10 @@ export function startHomeRouting(options: {
    * `availableModels` stays the raw pool for pins, names, and the quota
    * gate, and a picker reads its listed part (`slots.listedOf`).
    */
-  const routableModels = () => slots.routable(availableModels()).models;
-  const firstmateRoutableModels = () => slots.firstmateRoutable(availableModels()).models;
+  const strictSlots = () => settings.getFirstmateResilience().strictListedOnly;
+  const routableModels = () => slots.routable(availableModels(), { strict: strictSlots() }).models;
+  const firstmateRoutableModels = () =>
+    slots.firstmateRoutable(availableModels(), { strict: strictSlots() }).models;
   /**
    * The decision-model pool (W1 S10): every routable model a classifier
    * session can be created on - Pi-served in process, Claude-served on the
